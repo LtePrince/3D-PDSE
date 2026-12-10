@@ -1,0 +1,16 @@
+#!/bin/sh
+# Use Orbbec libraries for this process only; preserve the Microsoft defaults.
+set -eu
+
+if [ "$#" -eq 0 ]; then
+    echo 'Usage: orbbec-exec COMMAND [ARGUMENTS...]' >&2
+    exit 2
+fi
+
+export LD_LIBRARY_PATH="/opt/orbbec-runtime/usr/lib/x86_64-linux-gnu:/opt/orbbec-runtime/lib/x86_64-linux-gnu:/opt/orbbec-k4a/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="/opt/orbbec-k4a/bin:$PATH"
+
+# Orbbec loads its packaged configuration and plugins relative to this directory.
+# Pass absolute paths for recording inputs and outputs.
+cd /opt/orbbec-k4a/bin
+exec "$@"

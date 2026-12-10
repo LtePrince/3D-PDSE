@@ -1,0 +1,7 @@
+Package: *
+Pin: release n=bionic
+Pin-Priority: 100
+
+Package: libk4a* k4a-tools
+Pin: release n=bionic
+Pin-Priority: 500

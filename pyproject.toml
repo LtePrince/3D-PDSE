@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdse"
+version = "0.1.0"
+description = "Minimal RGBD keypoint analysis with Azure Kinect Body Tracking"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.optional-dependencies]
+api = ["fastapi>=0.115,<0.116", "uvicorn>=0.30,<0.34", "pydantic>=2,<3"]
+
+[project.scripts]
+pdse = "pdse.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"pdse.utils.adapters.k4a" = ["native/*.cpp"]
+"pdse.utils.geometry" = ["native/*.cpp", "native/*.hpp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

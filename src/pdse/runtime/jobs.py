@@ -1,0 +1,487 @@
+"""Serialized recording/inference jobs with SDK environments isolated in processes."""
+
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from pdse.inputs.recordings import RGBDRecording
+from pdse.utils.storage.photos import read_photo
+from pdse.utils.storage.calibrations import publish_snapshot
+from pdse.utils.storage.masks import SCHEMA as MASKS_SCHEMA, masks_destination
+from pdse.pipeline.back_surface import prepare_photo_analysis
+from pdse.utils.storage.analyses import AnalysisRun, create_run, read_manifest
+from pdse.types.analysis import STAGES as ANALYSIS_STAGES
+
+
+class JobManager:
+    def __init__(self, model_path, camera_library="/opt/orbbec-k4a/lib/libk4a.so"):
+        self.model_path = Path(model_path)
+        self.camera_library = Path(camera_library)
+        self.jobs = {}
+        self.lock = threading.RLock()
+        self.changes = threading.Condition(self.lock)
+        self._revision = 0
+        self._finished_revision = 0
+        self._latest_job = None
+        self.active = None
+        self.closed = False
+
+    def create(self, library, kind, source=None, **options):
+        with self.lock:
+            if self.closed or self.active:
+                raise RuntimeError("Another capture, inference or analysis job is active; stop it or wait for completion")
+            if kind not in ("recording", "photo", "inference", "calibration", "analysis"):
+                raise ValueError("Unknown job kind")
+            if source is not None and not source.exists():
+                raise FileNotFoundError(source)
+            if kind == "inference" and not self.model_path.is_file():
+                raise FileNotFoundError("Body tracking model is missing: {}".format(self.model_path))
+            if kind in ("recording", "photo", "calibration") and not self.camera_library.is_file():
+                raise FileNotFoundError("Orbbec camera library is missing: {}".format(self.camera_library))
+            job_id = uuid.uuid4().hex
+            if kind == "recording":
+                capture_settings = "_{}_{}_{}fps".format(options["color"], options["depth"], options["fps"])
+                output = library.destination(options.get("name", "femto-bolt"), "video", stem_suffix=capture_settings)
+            elif kind == "photo":
+                capture_settings = "_{}_{}".format(options["color"], options["depth"])
+                output = library.destination(options.get("name", "femto-bolt"), "photo", stem_suffix=capture_settings)
+            elif kind == "calibration":
+                output = library.root / "calibrations" / (job_id + ".json")
+            elif kind == "analysis":
+                request = prepare_photo_analysis(library, source, options["masks_path"], options["keypoints_path"])
+                request["id"] = job_id
+                output = library.root / "analyses" / (source.name[:150] + "-analysis-" + job_id[:8])
+                create_run(output, request)
+            else:
+                output = library.destination(source.stem + "-keypoints", "json")
+            job = {"id": job_id, "kind": kind, "status": "running", "directory": str(library.root),
+                   "source_id": library.identity(source) if source else None, "source_path": str(source) if source else None, "output_id": None,
+                   "captures_read": 0, "elapsed_seconds": 0, "error": None,
+                   "created": time.time(), "duration": options.get("duration"), "filename": output.name,
+                   "delay": options.get("delay"), "preview_until": None,
+                   "photo_count": options.get("count", 1) if kind == "photo" else None,
+                   "output_ids": []}
+            state = {"info": job, "event": threading.Event(), "process": None, "output": output, "library": library}
+            if kind == "analysis":
+                job.update(analysis_path=str(output), analysis_inputs=request["inputs"], analysis_revision=0,
+                           analysis_stage=None, analysis_stages={stage: {"status": "pending", "artifacts": []}
+                                                                for stage in ANALYSIS_STAGES})
+                state.update(analysis_mtime=None, protected_paths=[Path(value) for value in request["inputs"].values() if value])
+            if kind == "inference":
+                state["masks_output"] = masks_destination(library.root / "masks", source)
+                state["masks_staging"] = library.root / ".jobs" / (job_id + ".masks")
+                job.update(masks_path=None, masks_status=None)
+            if kind == "calibration":
+                state.update(snapshot=library.root / ".jobs" / (job_id + ".calibration.json"),
+                             command=library.root / ".jobs" / (job_id + ".calibrate.json"),
+                             live=None, live_revision=0, live_mtime=None, pending_attempt=None)
+            if kind == "photo":
+                state["photo_outputs"] = [output.with_name("{}_{:04d}".format(output.name, index))
+                                           for index in range(1, job["photo_count"] + 1)]
+                state["last_photo"] = None
+            state["preview"] = library.root / ".jobs" / (job_id + ".jpg")
+            self.jobs[job_id] = state
+            self.active = job_id
+            thread = threading.Thread(target=self._run, args=(state, source, options), daemon=True)
+            state["thread"] = thread
+            thread.start()
+            self._publish(job)
+            return dict(job)
+
+    def _publish(self, job, finished=False):
+        # The latest snapshot bounds memory even when a browser reads slowly.
+        with self.changes:
+            self._revision += 1
+            if finished:
+                self._finished_revision = self._revision
+            self._latest_job = dict(job)
+            self.changes.notify_all()
+
+    def event_snapshot(self):
+        with self.lock:
+            return {"revision": self._revision, "finished_revision": self._finished_revision,
+                    "job": dict(self._latest_job) if self._latest_job else None}
+
+    def wait_for_change(self, revision, timeout=15):
+        with self.changes:
+            self.changes.wait_for(lambda: self._revision > revision or self.closed, timeout)
+            return None if self.closed else self.event_snapshot()
+
+    def list(self):
+        with self.lock:
+            return [dict(s["info"]) for s in reversed(list(self.jobs.values()))]
+
+    def get(self, job_id):
+        with self.lock:
+            if job_id not in self.jobs:
+                raise FileNotFoundError("Job does not exist")
+            return dict(self.jobs[job_id]["info"])
+
+    def stop(self, job_id):
+        with self.lock:
+            self.get(job_id)
+            state = self.jobs[job_id]
+            if state["info"]["status"] == "running":
+                state["event"].set()
+                state["info"]["status"] = "stopping"
+                self._publish(state["info"])
+            return dict(state["info"])
+
+    def preview(self, job_id):
+        with self.lock:
+            info = self.get(job_id)
+            if info["kind"] == "photo" and info["status"] in ("completed", "cancelled", "failed"):
+                if time.time() >= (info.get("preview_until") or 0):
+                    raise FileNotFoundError("Photo preview has expired")
+                return (self.jobs[job_id]["last_photo"] / "color.jpg").read_bytes()
+            if info["kind"] not in ("recording", "photo") or info["status"] != "running":
+                raise FileNotFoundError("No live preview for this job")
+            path = self.jobs[job_id]["preview"]
+            # Never display an old frame as a live camera feed.
+            if not path.is_file() or time.time() - path.stat().st_mtime > 3:
+                raise FileNotFoundError("Waiting for a live RGB frame")
+            return path.read_bytes()
+
+    def busy(self, path):
+        with self.lock:
+            if not self.active:
+                return False
+            info = self.jobs[self.active]["info"]
+            paths = [info["source_path"], self.jobs[self.active]["output"]]
+            paths.append(self.jobs[self.active].get("masks_output"))
+            paths.extend(self.jobs[self.active].get("photo_outputs", []))
+            paths.extend(self.jobs[self.active].get("protected_paths", []))
+            return any(p and (Path(path) == Path(p) or Path(p) in Path(path).parents) for p in paths)
+
+    def _read_analysis(self, state):
+        if state["info"]["kind"] != "analysis":
+            return
+        path = state["output"] / "manifest.json"
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+        if state["analysis_mtime"] == stamp:
+            return
+        manifest = read_manifest(state["output"])
+        if manifest["id"] != state["info"]["id"]:
+            raise ValueError("Analysis manifest belongs to another job")
+        with self.lock:
+            state["analysis_mtime"] = stamp
+            state["info"].update(analysis_revision=manifest["revision"], analysis_stage=manifest["stage"],
+                                 analysis_stages=manifest["stages"])
+            self._publish(state["info"])
+
+    def _calibration_state(self, job_id):
+        self.get(job_id)
+        state = self.jobs[job_id]
+        if state["info"]["kind"] != "calibration":
+            raise ValueError("This job is not a calibration session")
+        return state
+
+    def calibration_snapshot(self, job_id):
+        with self.lock:
+            state = self._calibration_state(job_id)
+            data = dict(state["live"] or {"session_id": job_id, "updated": 0, "imu": None, "cloud": None,
+                                          "calibration": {"id": None, "status": "idle", "elapsed_seconds": 0, "result": None}, "saved": None})
+            running = state["info"]["status"] == "running"
+            stale = (not data["updated"] or time.time() - data["updated"] > 3 or
+                     data.get("imu_age_seconds", 0) > 0.5 or (data.get("cloud") or {}).get("age_seconds", 0) > 1)
+            data.update(revision=state["live_revision"], job_status=state["info"]["status"],
+                        error=state["info"]["error"], status="stopped" if not running else "stale" if stale else "live")
+            if stale or not running:
+                data.update(imu=None, cloud=None)
+            return data
+
+    def wait_for_calibration(self, job_id, revision, timeout=1):
+        with self.changes:
+            self.changes.wait_for(lambda: self.closed or self._calibration_state(job_id)["live_revision"] > revision or
+                                  self.jobs[job_id]["info"]["status"] not in ("running", "stopping"), timeout)
+            return None if self.closed else self.calibration_snapshot(job_id)
+
+    def calibrate(self, job_id):
+        with self.lock:
+            state = self._calibration_state(job_id)
+            current = self.calibration_snapshot(job_id)
+            if current["status"] != "live" or not current["imu"] or not (current["cloud"] or {}).get("points"):
+                raise RuntimeError("Wait for live IMU and depth data before calibrating")
+            if state["pending_attempt"] or current["calibration"]["status"] in ("collecting", "processing"):
+                raise RuntimeError("A calibration window is already being collected")
+            attempt_id = uuid.uuid4().hex
+            if state["command"].exists():
+                raise RuntimeError("A calibration request is already pending")
+            publish_snapshot(state["command"], {"id": attempt_id})
+            state["pending_attempt"] = attempt_id
+            return {"id": attempt_id, "status": "collecting"}
+
+    def calibration_result(self, job_id):
+        with self.lock:
+            state = self._calibration_state(job_id)
+            saved = (state["live"] or {}).get("saved")
+            if not saved:
+                raise FileNotFoundError("No accepted calibration has been saved in this session")
+            return saved["result"]
+
+    def _read_calibration(self, state):
+        if state["info"]["kind"] != "calibration" or not state["snapshot"].is_file():
+            return
+        stat = state["snapshot"].stat()
+        stamp = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+        if state["live_mtime"] == stamp:
+            return
+        data = json.loads(state["snapshot"].read_text())
+        if data.get("session_id") != state["info"]["id"]:
+            raise ValueError("Calibration snapshot belongs to another session")
+        with self.changes:
+            state["live"] = data
+            state["live_mtime"] = stamp
+            state["live_revision"] += 1
+            attempt = data["calibration"]
+            if attempt["id"] == state["pending_attempt"] and attempt["status"] not in ("collecting", "processing"):
+                state["pending_attempt"] = None
+            self.changes.notify_all()
+
+    @staticmethod
+    def _tail(path):
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 65536))
+            return stream.read().decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _signal(process, value):
+        try:
+            os.killpg(process.pid, value)
+        except ProcessLookupError:
+            pass
+
+    def _run(self, state, source, options):
+        info, output, library = state["info"], state["output"], state["library"]
+        partial = output.with_name("." + output.stem + ".partial.mkv") if info["kind"] == "recording" else output
+        if info["kind"] == "photo":
+            partial = library.root / ".jobs" / (info["id"] + ".photo")
+        log_path = library.root / ".jobs" / (info["id"] + ".log")
+        started = time.monotonic()
+        try:
+            if state["event"].is_set():
+                raise InterruptedError("Job cancelled before startup")
+            environment = os.environ.copy()
+            package_root = str(Path(__file__).resolve().parents[2])
+            environment["PYTHONPATH"] = package_root + os.pathsep + environment.get("PYTHONPATH", "")
+            if info["kind"] in ("recording", "photo", "calibration"):
+                wrapper = shutil.which("orbbec-exec") or (Path(__file__).resolve().parents[3] / "docker/orbbec-exec")
+                command = ["sh", str(wrapper), sys.executable, "-m", "pdse.runtime.capture",
+                           "--output", str(partial), "--preview", str(state["preview"]),
+                           "--color", options.get("color", "720p"), "--depth", options.get("depth", "NFOV_UNBINNED"),
+                           "--fps", str(options.get("fps", 15))]
+                if info["kind"] == "calibration":
+                    command = ["sh", str(wrapper), sys.executable, "-m", "pdse.runtime.calibration",
+                               "--snapshot", str(state["snapshot"]), "--command", str(state["command"]),
+                               "--results", str(library.root / "calibrations"), "--session-id", info["id"], "--duration", "600"]
+                elif info["kind"] == "photo":
+                    command += ["--photo", "--delay", str(options["delay"]), "--count", str(info["photo_count"])]
+                else:
+                    command += ["--duration", str(options["duration"])]
+            elif info["kind"] == "analysis":
+                if "/opt/orbbec" in environment.get("LD_LIBRARY_PATH", ""):
+                    raise ValueError("Start pdse serve in the normal Microsoft SDK environment")
+                command = [sys.executable, "-m", "pdse.runtime.analysis", "--output", str(output)]
+            else:
+                # This service must be launched in the normal Microsoft SDK environment.
+                if "/opt/orbbec" in environment.get("LD_LIBRARY_PATH", ""):
+                    raise ValueError("Start pdse serve without orbbec-exec or an Orbbec LD_LIBRARY_PATH")
+                command = [sys.executable, "-m", "pdse", "offline", str(source), "--output", str(output),
+                           "--device", options["device"], "--model", str(self.model_path),
+                           "--floor-calibration-dir", str(library.root / "calibrations"),
+                           "--masks-output", str(state["masks_staging"] / "result"),
+                           "--gpu-device-id", str(options["gpu_index"]), "--timeout-ms", str(options["timeout_ms"])]
+                if options["max_frames"]:
+                    command += ["--max-frames", str(options["max_frames"])]
+            with log_path.open("w") as log:
+                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
+                with self.lock:
+                    state["process"] = process
+                stopping_at = None
+                notified_elapsed = 0
+                while process.poll() is None:
+                    self._read_calibration(state)
+                    self._read_analysis(state)
+                    elapsed = time.monotonic() - started
+                    requested = state["event"].is_set() or (info["kind"] == "recording" and elapsed >= options["duration"])
+                    if requested and stopping_at is None:
+                        self._signal(process, signal.SIGINT)
+                        stopping_at = time.monotonic()
+                    if stopping_at is not None and time.monotonic() - stopping_at > 15:
+                        self._signal(process, signal.SIGKILL)
+                    with self.lock:
+                        info["elapsed_seconds"] = round(elapsed, 1)
+                        log.flush()
+                        matches = re.findall(r"Processed (\d+) captures", self._tail(log_path))
+                        if matches:
+                            info["captures_read"] = int(matches[-1])
+                        if elapsed - notified_elapsed >= 1:
+                            self._publish(info)
+                            notified_elapsed = elapsed
+                    time.sleep(0.2)
+                code = process.wait()
+                self._read_calibration(state)
+                self._read_analysis(state)
+            if info["kind"] == "analysis":
+                manifest = read_manifest(output)
+                if state["event"].is_set() and manifest["status"] != "completed":
+                    with self.lock:
+                        info["status"] = "cancelled"
+                    return
+                if code != 0 or manifest["status"] != "completed":
+                    raise RuntimeError(manifest.get("error") or "Photo analysis failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
+                with self.lock:
+                    info.update(status="completed", captures_read=1, output_id=library.identity(output))
+                return
+            if info["kind"] == "calibration":
+                if code != 0:
+                    raise RuntimeError("Calibration camera failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
+                with self.lock:
+                    info["status"] = "cancelled" if state["event"].is_set() else "completed"
+                return
+            if state["event"].is_set() and info["kind"] == "inference":
+                output.unlink(missing_ok=True)
+                with self.lock:
+                    info["status"] = "cancelled"
+                return
+            if info["kind"] == "photo":
+                with self.lock:
+                    info["captures_read"] = 0
+                for index, destination in enumerate(state["photo_outputs"], 1):
+                    captured = partial / "{:04d}".format(index)
+                    if not captured.is_dir():
+                        break
+                    try:
+                        read_photo(captured)
+                    except (ValueError, OSError):
+                        if code != 0 or state["event"].is_set():
+                            break  # A stopped/failed write stays private; earlier photos survive.
+                        raise
+                    if destination.exists():
+                        raise FileExistsError(destination)
+                    captured.rename(destination)
+                    destination.chmod(0o755)
+                    with self.lock:
+                        state["last_photo"] = destination
+                        info["captures_read"] = index
+                        info["output_id"] = library.identity(destination)
+                        info["output_ids"] = [*info["output_ids"], info["output_id"]]
+                if partial.is_dir() and not any(partial.iterdir()):
+                    partial.rmdir()
+                if state["event"].is_set():
+                    with self.lock:
+                        info["status"] = "cancelled"
+                    return
+                if code != 0 or info["captures_read"] != info["photo_count"]:
+                    raise RuntimeError("Photo capture failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
+            elif info["kind"] == "recording":
+                if code != 0 or not partial.is_file():
+                    raise RuntimeError("Recorder failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
+                # SDK playback confirms a depth + IR capture before publication.
+                with RGBDRecording(partial) as recording:
+                    for _ in range(150):
+                        frame = recording.read()
+                        if frame is None or (frame.depth is not None and frame.infrared is not None):
+                            break
+                    if frame is None or frame.depth is None or frame.infrared is None:
+                        raise ValueError("Recording has no usable depth/IR capture in its first 150 captures")
+                os.link(partial, output)
+                partial.unlink()
+            elif code != 0:
+                raise RuntimeError("Inference failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
+            else:
+                with output.open() as stream:
+                    result = json.load(stream)
+                masks_partial = state["masks_staging"] / "result"
+                with (masks_partial / "index.json").open() as stream:
+                    masks_index = json.load(stream)
+                if (masks_index.get("schema_version") != MASKS_SCHEMA
+                        or masks_index.get("source_file") != str(source.resolve())
+                        or masks_index.get("keypoints_file") != str(output.resolve())
+                        or masks_index["summary"]["captures_read"] != result["summary"]["captures_read"]
+                        or len(masks_index["frames"]) != result["summary"]["captures_read"]
+                        or masks_index["summary"]["status"] not in ("completed", "partial")):
+                    raise ValueError("Masks output does not match the inference result")
+                if state["masks_output"].exists():
+                    raise FileExistsError(state["masks_output"])
+                masks_partial.rename(state["masks_output"])
+                with self.lock:
+                    info["captures_read"] = result["summary"]["captures_read"]
+                    info["masks_path"] = str(state["masks_output"])
+                    info["masks_status"] = masks_index["summary"]["status"]
+            if info["kind"] != "photo":
+                output.chmod(0o644)
+            with self.lock:
+                info["status"] = "completed"
+                if info["kind"] != "photo":
+                    info["output_id"] = library.identity(output)
+        except InterruptedError:
+            with self.lock:
+                info["status"] = "cancelled"
+        except Exception as error:
+            with self.lock:
+                info.update(status="failed", error=str(error))
+            # Keep a failed recording in .jobs for recovery, not in the usable video list.
+            if partial.is_file() and info["kind"] == "recording":
+                os.replace(partial, library.root / ".jobs" / partial.name)
+        finally:
+            process = state.get("process")
+            if process is not None and process.poll() is None:
+                self._signal(process, signal.SIGINT)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self._signal(process, signal.SIGKILL)
+                    process.wait()
+            if info["kind"] == "analysis":
+                try:
+                    run = AnalysisRun(output)
+                    if run.manifest["status"] == "running":
+                        run.finish("cancelled" if state["event"].is_set() else "failed", info.get("error") or "Analysis worker stopped")
+                    self._read_analysis(state)
+                except (OSError, ValueError):
+                    pass
+            if info["kind"] == "calibration":
+                state["snapshot"].unlink(missing_ok=True)
+                state["snapshot"].with_suffix(".json.tmp").unlink(missing_ok=True)
+                state["command"].unlink(missing_ok=True)
+                state["command"].with_suffix(".json.tmp").unlink(missing_ok=True)
+            state["preview"].unlink(missing_ok=True)
+            state["preview"].with_suffix(".jpg.tmp").unlink(missing_ok=True)
+            if info["kind"] == "inference":
+                if state["masks_staging"].exists():
+                    shutil.rmtree(state["masks_staging"])
+                for temporary in output.parent.glob("." + output.name + "-*.tmp"):
+                    temporary.unlink(missing_ok=True)
+            with self.lock:
+                if state.get("last_photo") is not None:
+                    info["preview_until"] = time.time() + 10
+                info["elapsed_seconds"] = round(time.monotonic() - started, 1)
+                state["process"] = None
+                self.active = None
+                if info["kind"] == "calibration":
+                    live = state.get("live")
+                    if live and live["calibration"]["status"] in ("collecting", "processing"):
+                        state["live"] = {**live, "calibration": {**live["calibration"], "status": "cancelled"}}
+                    state["pending_attempt"] = None
+                    state["live_revision"] += 1
+                self._publish(info, finished=True)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.changes.notify_all()
+            states = list(self.jobs.values())
+            for state in states:
+                state["event"].set()
+        for state in states:
+            state["thread"].join(timeout=20)

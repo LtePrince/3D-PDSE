@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!docker/
+!docker/azure-kinect.list
+!docker/azure-kinect.pref
+!docker/orbbec-exec

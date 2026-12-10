@@ -1,0 +1,10 @@
+# Generated recordings and analysis results
+/outputs/
+
+# Python and native build artifacts
+/build/
+/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/

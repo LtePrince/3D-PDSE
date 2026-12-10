@@ -1,0 +1,148 @@
+"""Backend-owned resource files. Hiding and references are browser state."""
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import uuid
+
+from pdse.utils.storage.mask_resources import delete_mask_group, mask_group
+from pdse.utils.storage.photos import PHOTO_FILES, photo_metadata
+
+
+class ResourceLibrary:
+    def __init__(self, directory, allowed_roots):
+        self.root = Path(directory).resolve()
+        self.allowed_roots = [Path(p).resolve() for p in allowed_roots]
+        self._check_allowed(self.root)
+        self._cache = {}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for name in ("json", "videos", "photos", "masks", "calibrations", "analyses", ".jobs"):
+            folder = self.root / name
+            if folder.is_symlink():
+                raise ValueError("Resource subdirectories must not be symlinks")
+            folder.mkdir(exist_ok=True)
+
+    def _check_allowed(self, path):
+        for root in self.allowed_roots:
+            try:
+                path.relative_to(root)
+                return
+            except ValueError:
+                pass
+        raise ValueError("Path is outside the service's allowed roots: {}".format(path))
+
+    @staticmethod
+    def identity(path):
+        return hashlib.sha256(str(path).encode()).hexdigest()[:24]
+
+    def validate_path(self, path):
+        original = Path(path).expanduser()
+        if original.is_symlink():
+            raise ValueError("Resource paths must not be symlinks")
+        path = original.resolve(strict=True)
+        self._check_allowed(path)
+        if path.is_dir():
+            if path == self.root or path in [self.root / name for name in ("json", "videos", "photos", "masks", "calibrations", "analyses", ".jobs")]:
+                raise ValueError("Select a data group, not a resource directory")
+            if (path.parent in (self.root / "photos", self.root / "masks")
+                    or (path / "metadata.json").is_file() or (path / "index.json").is_file()):
+                return path
+            raise ValueError("Select an RGBD photo or masks folder, not a resource directory")
+        if not path.is_file() or path.suffix.lower() not in (".json", ".mkv"):
+            raise ValueError("Only JSON, MKV, RGBD photo and masks groups can be managed")
+        return path
+
+    def inspect(self, path):
+        path = self.validate_path(path)
+        stat = path.stat()
+        masks = path.is_dir() and (path.parent == self.root / "masks" or (path / "index.json").is_file())
+        item = {"id": self.identity(path), "name": path.name, "path": str(path),
+                "kind": "masks" if masks else "photo" if path.is_dir() else "json" if path.suffix.lower() == ".json" else "video",
+                "size": stat.st_size, "modified": stat.st_mtime,
+                "valid": True, "error": None}
+        if item["kind"] == "json":
+            key = (str(path), stat.st_mtime_ns, stat.st_size)
+            if key not in self._cache:
+                try:
+                    data = self.read_json(path)
+                    self._cache[key] = {"frames": len(data["frames"]), "joints": len(data["joint_names"]),
+                                        "input_type": data.get("input_type", "rgbd_recording"),
+                                        "source_file": data.get("source_file") if isinstance(data.get("source_file"), str) else None}
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    self._cache[key] = {"valid": False, "error": str(error)}
+            item.update(self._cache[key])
+        elif item["kind"] == "masks":
+            try:
+                data, files = mask_group(path)
+                item.update(size=sum(file.stat().st_size for file in files),
+                            modified=(path / "index.json").stat().st_mtime,
+                            frames=len(data["frames"]), mask_status=data["summary"]["status"],
+                            input_type=data.get("input_type"), source_file=data.get("source_file"),
+                            keypoints_file=data.get("keypoints_file"))
+            except (OSError, ValueError) as error:
+                item.update(valid=False, error=str(error))
+        elif item["kind"] == "photo":
+            item["size"] = sum((path / name).stat().st_size for name in PHOTO_FILES
+                               if (path / name).is_file() and not (path / name).is_symlink())
+            try:
+                metadata = photo_metadata(path)
+                item.update(frames=1, color_resolution=metadata["calibration"]["color_resolution"],
+                            depth_mode=metadata["calibration"]["depth_mode"])
+            except (OSError, ValueError) as error:
+                item.update(valid=False, error=str(error))
+        return item
+
+    def list(self):
+        paths = [p for folder, suffix in (("json", ".json"), ("videos", ".mkv"))
+                 for p in (self.root / folder).iterdir() if p.suffix.lower() == suffix]
+        paths.extend(p for p in (self.root / "photos").iterdir() if p.is_dir() and not p.name.startswith("."))
+        paths.extend(p for p in (self.root / "masks").iterdir() if p.is_dir() and not p.name.startswith("."))
+        items = [self.inspect(p) for p in paths if not p.is_symlink()]
+        return sorted(items, key=lambda p: (-p["modified"], p["name"]))
+
+    def delete(self, path):
+        path = self.validate_path(path)
+        if path.is_dir():
+            if path.parent == self.root / "masks" or (path / "index.json").is_file():
+                delete_mask_group(path)
+                return
+            # An explicit photo-group deletion never recursively removes arbitrary data.
+            entries = list(path.iterdir())
+            if any(p.name not in PHOTO_FILES or p.is_symlink() or not p.is_file() for p in entries):
+                raise ValueError("Photo folder contains extra files; only the known photo data group can be deleted")
+            if path.parent != self.root / "photos":
+                photo_metadata(path)
+            for entry in entries:
+                entry.unlink()
+            path.rmdir()
+            return
+        path.unlink()  # Exact validated UI path only, never a recursive operation.
+
+    @staticmethod
+    def read_json(path):
+        if path.stat().st_size > 50 * 1024 * 1024:
+            raise ValueError("JSON exceeds the 50 MB viewer limit")
+        with path.open() as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or not isinstance(data.get("frames"), list) or not isinstance(data.get("joint_names"), list) or not isinstance(data.get("bone_list"), list):
+            raise ValueError("Not a skeleton result JSON (joint_names, bone_list, frames required)")
+        return data
+
+    def destination(self, filename, kind, *, stem_suffix=""):
+        if kind == "masks":
+            stem = Path(filename).name
+            if stem.lower().endswith(".zip"):
+                stem = stem[:-4]
+            stem = re.sub(r"-masks-[0-9a-f]{8}$", "", stem)
+            return self.root / "masks" / (stem + "-masks-" + uuid.uuid4().hex[:8])
+        if kind == "photo":
+            stem = "".join(c if c.isalnum() or c in "-_ " else "_" for c in Path(filename).name)[:100 - len(stem_suffix)].strip() or "photo"
+            return self.root / "photos" / (stem + stem_suffix + "-" + uuid.uuid4().hex[:8])
+        suffix = ".json" if kind == "json" else ".mkv"
+        stem = Path(filename).name
+        if stem.lower().endswith(suffix):
+            stem = stem[:-len(suffix)]
+        # Reserve room for runtime-supplied capture settings when the user name is long.
+        stem = "".join(c if c.isalnum() or c in "-_ " else "_" for c in stem)[:100 - len(stem_suffix)].strip() or "recording"
+        return self.root / ("json" if kind == "json" else "videos") / (stem + stem_suffix + "-" + uuid.uuid4().hex[:8] + suffix)
