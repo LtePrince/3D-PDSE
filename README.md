@@ -75,7 +75,7 @@ In the same container terminal:
 pdse serve --host 0.0.0.0 --port 8000
 ```
 
-Keep that terminal open. Configure VisualPanel with service URL `http://localhost:8000` and resource directory `outputs`. Start the frontend separately using its [README](https://github.com/LtePrince/3D-VisualPanel). Interactive API documentation is at [localhost:8000/docs](http://localhost:8000/docs).
+Keep that terminal open. VisualPanel's Next.js server connects through `PDSE_BACKEND_URL`, defaulting to `http://localhost:8000`; its browser uses same-origin API routes. Set resource directory `outputs` in VisualPanel and start the frontend separately using its [README](https://github.com/LtePrince/3D-VisualPanel). Interactive API documentation is at [localhost:8000/docs](http://localhost:8000/docs).
 
 Start the service in the normal Microsoft SDK environment. Camera workers select the isolated Orbbec environment themselves; do not launch `pdse serve` through `orbbec-exec`.
 
