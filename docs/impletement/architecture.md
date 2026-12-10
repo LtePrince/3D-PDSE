@@ -2,137 +2,113 @@
 
 ## Scope
 
-This document defines the planned source structure for 3D-PDSE. It covers static RGB and RGBD analysis, offline recordings, real-time camera analysis, keypoint detection, skeletal estimation, and subsequent pose and motion analysis.
+This document describes the current RGBD implementation and the boundaries retained for future RGB, real-time pose, skeletal-estimation, and motion-analysis work. Current scope includes offline keypoints/masks, acquisition, IMU-assisted floor calibration, photo back-surface analysis, and the optional FastAPI service.
 
-The structure is a development plan, not a statement that all modules are implemented. Create modules as their functionality is introduced. Package initialization files are omitted from the tree for readability.
+## Current Source Layout
 
-## Source Layout
+Only implemented modules are shown. Package initialization files are omitted.
 
 ```text
-src/
-└── pdse/
-    ├── types/                         # Shared project data types
-    │   ├── config.py                  # Input and model configuration types
-    │   ├── frames.py                  # RGB/RGBD frames, IDs, acquisition times
-    │   ├── calibration.py             # Camera calibration, coordinates, units
-    │   ├── keypoints.py               # Keypoints, confidence, validity, provenance
-    │   ├── skeleton.py                # Topology, skeletal poses, extended structures
-    │   ├── results.py                 # Structured frame-level analysis results
-    │   └── status.py                  # Detection, error, and execution states
-    │
-    ├── inputs/                        # File input and device acquisition
-    │   ├── base.py                    # Common input lifecycle and frame interface
-    │   ├── factory.py                 # Input selection from configuration
-    │   ├── images.py                  # RGB images and static RGBD input groups
-    │   ├── video.py                   # Conventional video input
-    │   ├── recordings.py              # RGBD recording input, including K4A MKV
-    │   └── cameras/
-    │       ├── base.py                # Camera interface and supported capabilities
-    │       ├── config.py              # Device selection, capture modes, stream settings
-    │       ├── factory.py             # Camera construction and mode validation
-    │       ├── rgb_camera.py          # Conventional RGB camera acquisition
-    │       ├── femto_bolt.py          # Orbbec Femto Bolt acquisition
-    │       └── azure_kinect.py        # Future Azure Kinect acquisition
-    │
-    ├── inference/                     # Keypoint inference and skeletal estimation
-    │   ├── keypoints/
-    │   │   ├── base.py                # Common keypoint model interface
-    │   │   ├── rgb/
-    │   │   │   └── <model_name>.py    # Individual RGB model implementations
-    │   │   └── rgbd/
-    │   │       └── k4abt.py           # Azure Kinect Body Tracking implementation
-    │   └── skeleton/
-    │       ├── base.py                # Skeletal estimator interface and capabilities
-    │       ├── definitions/           # Named and versioned skeletal definitions
-    │       ├── construction.py        # Basic skeleton construction from keypoints
-    │       ├── constraints.py         # Bone-length and kinematic constraints
-    │       ├── segments.py            # Body segments and local reference frames
-    │       ├── extensions/
-    │       │   ├── pelvis.py          # Pelvic orientation and derived joints
-    │       │   ├── trunk.py           # Trunk axes and related derived structures
-    │       │   └── spine.py           # Research estimates of spinal reference lines
-    │       └── models/
-    │           └── <model_name>.py    # Full skeletal estimation model implementations
-    │
-    ├── analysis/                      # Pose interpretation and motion measurements
-    │   ├── angles.py                  # Joint and segment angles
-    │   ├── posture.py                 # Posture categories, alignment, asymmetry
-    │   ├── curvature.py               # Reference-line deviation, bending, curvature
-    │   ├── motion.py                  # Trajectories and range of motion
-    │   └── statistics.py              # Temporal summaries and valid-data proportions
-    │
-    ├── pipeline/                      # Analysis composition and public analysis entry
-    │   ├── analyzer.py                # Shared analysis orchestration
-    │   ├── config.py                  # Workflow settings and enabled analysis steps
-    │   └── workflows/
-    │       ├── rgb.py                 # Explicit RGB model and processing composition
-    │       └── rgbd.py                # Explicit RGBD model and processing composition
-    │
-    ├── runtime/                       # Task execution and continuous operation
-    │   ├── offline.py                 # Static, video, and recording analysis execution
-    │   ├── realtime.py                # Capture scheduling, bounded queues, frame policies
-    │   └── sessions.py                # Session lifecycle, cancellation, execution state
-    │
-    ├── utils/                         # Supporting modules grouped by responsibility
-    │   ├── geometry/
-    │   │   ├── projection.py          # Projection and depth back-projection
-    │   │   ├── transforms.py          # Coordinate-frame transformations
-    │   │   └── rotations.py           # Quaternion and rotation-matrix operations
-    │   ├── processing/
-    │   │   ├── quality.py             # Quality assessment and anomaly flags
-    │   │   ├── mapping.py             # Explicit keypoint and skeleton mappings
-    │   │   ├── filtering.py           # Temporal filtering and smoothing
-    │   │   ├── association.py         # Cross-frame person association when required
-    │   │   └── completion.py          # Missing-data completion with provenance
-    │   ├── adapters/
-    │   │   └── k4a/
-    │   │       ├── sensor.py          # Sensor SDK bindings and calibration access
-    │   │       ├── playback.py        # Recording playback SDK bindings
-    │   │       └── body_tracking.py   # Tracking SDK bindings and native resource handling
-    │   ├── storage/
-    │   │   ├── serialization.py       # Versioned result encoding and decoding
-    │   │   ├── recordings.py          # Raw input and recording persistence
-    │   │   └── results.py             # Analysis result persistence and retrieval
-    │   └── rendering/
-    │       ├── overlay.py             # Exportable 2D keypoint and skeleton annotations
-    │       └── depth_preview.py       # Depth visualization for preview
-    │
-    ├── cli/
-    │   └── main.py                    # Command-line arguments and application entry
-    │
-    └── api/
-        ├── app.py                     # FastAPI application assembly
-        ├── schemas.py                 # HTTP request and response schemas
-        └── routes/
-            ├── capabilities.py        # Supported inputs, models, skeletons, measurements
-            ├── analysis.py            # Single-input analysis endpoints
-            ├── tasks.py               # Offline task submission, progress, results
-            └── sessions.py            # Real-time session control and result delivery
+src/pdse/
+├── types/
+│   ├── config.py                  # Offline/model settings
+│   ├── frames.py                  # Owned images, layouts and timestamps
+│   ├── calibration.py             # Portable device calibration
+│   ├── keypoints.py               # Joint quality and provenance
+│   ├── results.py                 # Keypoints and optional body-index image
+│   └── analysis.py                # Photo-analysis schema, stages and artifacts
+├── inputs/
+│   ├── base.py                    # Frame input contract
+│   ├── images.py                  # Complete RGBD photo input
+│   ├── recordings.py              # K4A-compatible MKV input
+│   └── cameras/
+│       ├── config.py              # Camera/capture validation
+│       ├── factory.py             # Explicit camera creation
+│       └── femto_bolt.py           # Acquisition, recording, IMU and points
+├── inference/keypoints/rgbd/
+│   └── k4abt.py                   # Explicit model and native skeleton definition
+├── analysis/
+│   ├── back_surface.py            # Visible torso/back candidate extraction
+│   ├── back_contours.py           # Height/depth sections and profiles
+│   └── spinal_surface.py          # Surface-evidence candidates and estimated path
+├── pipeline/
+│   └── back_surface.py            # Explicit four-stage photo workflow
+├── runtime/
+│   ├── offline.py                 # Photo/MKV -> one prediction -> JSON and masks
+│   ├── jobs.py                    # Serialized tasks, processes and job events
+│   ├── capture.py                 # Recording/photography and shared RGB preview
+│   ├── calibration.py             # Exclusive live IMU/depth calibration worker
+│   └── analysis.py                # Offline photo-analysis worker
+├── utils/
+│   ├── adapters/k4a/
+│   │   ├── _native.py             # Native ABI, owned data conversion
+│   │   ├── sensor.py              # Camera/recording/IMU/point SDK calls
+│   │   ├── playback.py            # Recording SDK ownership
+│   │   ├── body_tracking.py       # Tracker ownership
+│   │   ├── geometry.py            # Offline depth projection context
+│   │   └── native/bridge.cpp      # C++ SDK boundary
+│   ├── geometry/
+│   │   ├── floor.py               # Python boundary for the native floor solver
+│   │   ├── transforms.py          # Camera-origin floor-aligned frames
+│   │   ├── surface.py             # Pixel mesh and torso frame
+│   │   ├── contours.py            # Shared-edge marching triangles
+│   │   └── native/
+│   │       ├── gravity.hpp        # Stationary IMU/gravity checks
+│   │       ├── floor.hpp          # SDK-independent floor estimation
+│   │       └── solve.cpp          # Solver JSON boundary
+│   └── storage/
+│       ├── results.py            # Keypoint JSON publication
+│       ├── photos.py             # Complete photo groups
+│       ├── masks.py              # Lossless mask writer
+│       ├── mask_resources.py     # Mask validation/transfer/deletion
+│       ├── library.py            # Resource roots and exact-path operations
+│       ├── calibrations.py       # Accepted references and live snapshots
+│       └── analyses.py           # Versioned manifests and stage artifacts
+├── cli/main.py                   # Public offline and serve commands
+└── api/
+    ├── app.py                    # HTTP routes and protocol handling
+    └── schemas.py                # Request validation
 ```
 
-`<model_name>.py` denotes a future file named after the selected model; it is not a literal filename to create.
+The repository-root `CMakeLists.txt` builds `pdse_k4a` and the SDK-independent `pdse_geometry` library. Python discovers their checkout build paths or uses explicit environment overrides. Docker, SDK setup, tests, and generated `outputs` remain outside `src`.
+
+## Planned Extensions
+
+These are design locations, not existing modules or a requirement to create placeholders.
+
+| Area | Planned modules and responsibilities |
+| --- | --- |
+| Shared types | `types/skeleton.py` and `types/status.py` when additional skeleton/status contracts are needed |
+| Inputs | `inputs/factory.py`, conventional RGB image/video readers, additional camera drivers and shared camera bases as needed |
+| Keypoint inference | Explicit `inference/keypoints/rgb/<model_name>.py` implementations and shared bases when multiple callers/models require them |
+| Skeletal estimation | `inference/skeleton/` with definitions, construction, constraints, segments, pelvis/trunk/spine extensions, and concrete full-skeleton models |
+| General analysis | `analysis/angles.py`, `posture.py`, `curvature.py`, `motion.py`, and `statistics.py` for declared pose/motion metrics |
+| Shared orchestration | `pipeline/analyzer.py`, `pipeline/config.py`, and explicit RGB/RGBD workflows when shared composition is needed |
+| Real-time runtime | `runtime/realtime.py` and session lifecycle modules for bounded acquisition/inference scheduling |
+| Supporting functions | Geometry/projection/rotation modules, quality/mapping/filtering/association/completion under `utils/processing`, and generated previews/annotations under `utils/rendering` as introduced |
+| API organization | Separate `api/routes/` modules when route splitting is warranted; capability discovery expands only with supported backend behavior |
 
 ## Module Responsibilities
 
 ### Shared Types
 
-`types` defines the data exchanged between modules without depending on camera SDKs, model frameworks, or HTTP transport. Input and model configuration types belong in `types/config.py`; workflow composition belongs in `pipeline/config.py`; camera-specific capture settings belong in `inputs/cameras/config.py`.
+`types` defines the data exchanged between modules without depending on camera SDKs, model frameworks, or HTTP transport. Input and model configuration types belong in `types/config.py`; camera-specific capture settings belong in `inputs/cameras/config.py`. `types/analysis.py` declares the current surface-analysis schema/stages. A future `pipeline/config.py` would hold shared workflow composition.
 
 Frame types retain acquisition timestamps and identifiers. Results separately record processing times, model versions, quality, and provenance. Two-dimensional coordinates, relative three-dimensional estimates, and physically scaled three-dimensional positions must remain distinguishable.
 
-`types/skeleton.py` supports more than joint locations: skeletal topology, segment orientation, local rotations, model parameters, and derived structures can be represented as supported by each estimator. Extended results remain distinguishable from basic keypoint results.
+The planned `types/skeleton.py` will support more than joint locations: skeletal topology, segment orientation, local rotations, model parameters, and derived structures can be represented as supported by each estimator. Extended results remain distinguishable from basic keypoint results.
 
 ### Inputs and Camera Factories
 
 `inputs` obtains data and returns a common frame representation. It does not perform human pose inference. File readers and camera implementations share lifecycle operations and report their available streams and calibration information.
 
-`inputs/factory.py` selects the input source category. Camera creation is delegated to `inputs/cameras/factory.py`, which selects a concrete camera implementation using user configuration and validates device selection, RGB/RGBD mode, resolution, depth mode, and frame rate. Unsupported combinations produce explicit errors rather than silently selecting different settings.
+Current `runtime/offline.py` explicitly selects `RGBDPhoto` for a directory or `RGBDRecording` for a recording. Camera workers use `inputs/cameras/factory.py` to create `FemtoBoltCamera` and validate device selection, RGB/RGBD mode, resolution, depth mode, and frame rate. Unsupported combinations produce explicit errors. A general input factory remains planned; it must delegate camera creation to the camera factory.
 
 RGB input may omit depth and depth calibration. RGBD input must preserve stream correspondence, timestamps, depth units, alignment status, and the calibration required by downstream operations. Camera factories do not manage analysis queues or inference threads.
 
 ### Inference
 
-`inference/keypoints` contains the concrete RGB and RGBD keypoint models. `inference/skeleton` contains basic construction, geometric or kinematic estimation, extended structures, and future models that estimate complete skeletal representations.
+Current `inference/keypoints/rgbd/k4abt.py` implements K4ABT and its native joint/topology definition. Concrete RGB models and `inference/skeleton` remain planned. The latter will own basic construction, geometric/kinematic estimation, extended structures, and full-skeleton models. The depth-derived spinal surface line is currently an `analysis` result, not an implementation of internal skeletal estimation.
 
 Inference has no factories, model registries, or dynamic string-based model loading. Workflows directly import and instantiate the concrete implementations they use. Shared base interfaces describe lifecycle, accepted inputs, output types, and supported capabilities; introduce them when multiple implementations or callers require a common contract.
 
@@ -142,15 +118,15 @@ Skeleton definitions preserve native joint names, topology, left/right semantics
 
 ### Analysis
 
-`analysis` interprets keypoints and skeletal structures to produce posture classifications and measurements. It does not acquire frames or invoke device SDKs. Each measurement declares its required inputs, reference frame, units, quality conditions, and reasons for being unavailable.
+`analysis` interprets depth points, person masks, reliable keypoints, floor references, and derived surface geometry. Current modules select the visible back candidate, extract contours/profiles, and estimate a surface-evidence path. SDK depth projection is invoked by `pipeline` through an adapter; analysis modules do not acquire frames or invoke SDKs. General posture classifications, skeletal measurements, angles, and motion metrics remain planned. Each derived result declares inputs, coordinates, units, quality, provenance, and rejection/unavailability reasons.
 
 Estimated skeletal structures and research measurements retain their definitions and sources. Spinal reference-line estimates are not treated as measured vertebral anatomy or automatically interpreted as clinical diagnoses.
 
 ### Pipeline and Runtime
 
-`pipeline/analyzer.py` provides the independent analysis entry and shared orchestration. Explicit RGB and RGBD workflows compose model calls, quality processing, skeletal estimation, and selected measurements. Shared orchestration is kept in the analyzer or reusable components rather than duplicated between workflows.
+Current offline inference is organized directly in `runtime/offline.py`: photo/MKV input → concrete `K4ABTModel` → keypoint and mask writers from one prediction. Current surface analysis is `runtime/analysis.py` → `pipeline/back_surface.py` → depth-projection adapter and the three `analysis` modules → per-stage storage. The photo workflow can be called independently of HTTP. A general `pipeline/analyzer.py` and explicit RGB/RGBD compositions remain future extensions, introduced only when reuse requires them.
 
-`runtime` controls how that analysis is executed over time. Offline execution traverses images, videos, or recordings. Real-time execution coordinates acquisition and inference, bounds queues, applies frame dropping or backpressure policies, and reports delays. Both reuse the same applicable workflows.
+`runtime/jobs.py` serializes recording, photography, inference, calibration, and surface-analysis jobs. Acquisition/calibration workers run in an isolated Orbbec process; inference and offline surface projection use Microsoft SDK processes. Calibration keeps acquisition responsive while a geometry thread fits immutable windows. Real-time human analysis scheduling, bounded inference queues, frame policies, and latency reporting remain planned and must reuse applicable workflows when introduced.
 
 Tracking, filtering, and historical state belong to an analysis instance or session, not global variables. Session changes and discontinuities trigger the appropriate state reset. Real-time results preserve frame association and never substitute stale results for the current frame.
 
@@ -161,18 +137,18 @@ Tracking, filtering, and historical state belong to an analysis instance or sess
 | Subpackage | Responsibility |
 | --- | --- |
 | `geometry` | Reusable spatial mathematics, projection, and coordinate transformations |
-| `processing` | Quality handling, semantic mapping, temporal filtering, association, and completion |
+| `processing` (planned) | Quality handling, semantic mapping, temporal filtering, association, and completion |
 | `adapters` | External SDK calls, native data conversion, handle ownership, and resource release |
 | `storage` | Serialization and persistence of inputs and analysis results |
-| `rendering` | Backend-generated annotation images and depth previews |
+| `rendering` (planned) | Generated annotation images and depth previews; current acquisition JPEGs reuse camera captures |
 
 Pure calculations use functions where suitable. SDK resources and temporal processing may require stateful objects; placing them under `utils` does not make them global or stateless. Native SDK handles remain within adapters, and external callers receive project data types with explicit ownership rules for any shared buffers.
 
-Input readers and storage modules have separate roles: readers expose frames for analysis, while storage tools handle persistence and encoding. Skeletal definitions live under `inference/skeleton/definitions`; the data structures used to represent those definitions live under `types`.
+Input readers and storage modules have separate roles: readers expose frames for analysis, while storage tools handle persistence and encoding. Current K4ABT topology lives with its concrete model. Future reusable skeletal definitions belong under `inference/skeleton/definitions`, with their shared data structures under `types`.
 
 ### CLI and API
 
-`cli` parses commands and invokes analysis or runtime operations. `api` exposes the same capabilities through FastAPI and translates between HTTP schemas and project types. Neither layer implements pose algorithms, skeletal estimation, or measurement calculations.
+`cli/main.py` exposes public `offline` and `serve` commands. The API additionally submits acquisition, calibration, and surface-analysis workers; they currently have internal module entry points rather than dedicated public CLI subcommands. Both boundaries reuse backend modules, while API handlers translate HTTP schemas and task/resource responses. Neither layer implements pose, floor, surface, or measurement algorithms. Current capabilities expose input/device choices and file-presence readiness, not physical device enumeration or verified GPU execution.
 
 The API manages external calls and delegates task and session execution to `runtime`. Interactive 3D visualization, user controls, and playback interfaces belong in the separate 3D-VisualPanel repository. Backend rendering is limited to generated previews and exportable annotations.
 
@@ -186,11 +162,11 @@ The API manages external calls and delegates task and session execution to `runt
 - Model weights, third-party repositories, recordings, and generated results remain outside `src`. Generated outputs belong in the Git-ignored `outputs` directory.
 - Tests, deployment configuration, and environment setup remain outside the application package.
 
-## Initial Implementation Scope
+## Current Implementation Scope
 
-Start with the shared frame and result types, K4A adapters, RGBD recording input, the K4ABT keypoint implementation, an explicit RGBD workflow, and the CLI. Preserve joint confidence and detection states from the start.
+Current scope comprises the modules in the current source tree: RGBD photo/MKV inference and masks; camera recording/interval photography/RGB preview; IMU-assisted floor references; four-stage single-photo surface analysis; resource persistence/transfer/deletion; public offline/service CLI entry points; and serialized FastAPI tasks with SSE.
 
-Add static RGBD and RGB input paths to meet the first-version functional scope. Introduce live camera input, real-time scheduling, additional RGB models, skeletal estimation models, and extended measurements as their capabilities are implemented. The architecture accommodates these additions without requiring placeholder implementations for every planned module.
+RGB inference, real-time human analysis, video surface fusion, expanded skeleton estimation, and general posture/motion metrics remain planned. Adding a new model must preserve explicit imports; adding skeletal estimation must not force all model inputs through keypoints. The current surface route retains its own depth/mask evidence rather than being described as an internal skeleton estimator.
 
 
 ## Implemented VisualPanel boundary
@@ -203,11 +179,11 @@ The additive native projection API takes raw calibration and a complete depth bu
 
 Masks are complete resource groups. `utils/storage/mask_resources.py` validates their index and exact frame layout, verifies decoded sizes/checksums and tracking-ID mappings during transfer, exports ZIPs through temporary disk, and deletes only the validated group. Uploads are validated privately before unique publication under `masks`; source and keypoint references remain in the index. Resource listing exposes those references and completion status without adding fields to keypoint JSON. The API reuses listing, inspection, upload, download and deletion operations rather than introducing an Analysis-specific resource registry.
 
-`runtime/jobs.py` serializes recording and offline inference. `runtime/capture.py` owns one camera input in an Orbbec subprocess: its SDK adapter writes the same captures to MKV and its RGB MJPEG bytes provide a bounded latest-frame preview. The camera factory still only creates inputs; SDK recording handles remain inside the adapter. Recording is published only after orderly flush/close and an SDK depth/IR playback check. The API serves a current JPEG without opening the camera, rejects stale frames, and removes temporary preview files when a job ends. Inference invokes the project CLI in a separate Microsoft SDK process. This preserves environment isolation and does not move analysis algorithms into API handlers. A job's active input/output cannot be deleted through the API. In-memory job state and per-job diagnostics are runtime concerns, separate from the browser's resource list preferences.
+`runtime/jobs.py` serializes all five current task kinds: recording, photography, inference, calibration, and analysis. `runtime/capture.py` owns one camera input in an Orbbec subprocess: its SDK adapter writes the same captures to MKV and its RGB MJPEG bytes provide a bounded latest-frame preview. The camera factory still only creates inputs; SDK recording handles remain inside the adapter. Recording is published only after orderly flush/close and an SDK depth/IR playback check. The API serves a current JPEG without opening the camera, rejects stale frames, and removes temporary preview files when a job ends. Inference invokes the project CLI in a separate Microsoft SDK process. This preserves environment isolation and does not move analysis algorithms into API handlers. A job's active input/output cannot be deleted through the API. In-memory job state and per-job diagnostics are runtime concerns, separate from the browser's resource list preferences.
 
 The CLI `serve` command runs this optional FastAPI wrapper. Existing offline CLI operation remains available. Generated uploads, recordings, results and logs stay under Git-ignored `outputs`.
 
-`runtime/calibration.py` owns an exclusive camera session created by `inputs/cameras/factory.py`, in the same isolated Orbbec environment as recording. Additive adapter functions expose IMU samples, ACCEL-to-DEPTH rotation and sampled depth-camera XYZ points without leaking SDK handles. `utils/geometry/native` contains the SDK-independent stationary-gravity and floor algorithms shared with the diagnostic probe. The `pdse_geometry` target exposes their JSON boundary to `utils/geometry/floor.py`. A single geometry thread consumes immutable windows while SDK acquisition remains on the camera thread. No model factory, inference registry, or API-side geometry is introduced.
+`runtime/calibration.py` owns an exclusive camera session created by `inputs/cameras/factory.py`, in the same isolated Orbbec environment as recording. Additive adapter functions expose IMU samples, ACCEL-to-DEPTH rotation and sampled depth-camera XYZ points without leaking SDK handles. `utils/geometry/native` contains the repository-owned, SDK-independent stationary-gravity and floor algorithms. The `pdse_geometry` target exposes their JSON boundary to `utils/geometry/floor.py`. A single geometry thread consumes immutable windows while SDK acquisition remains on the camera thread. No model factory, inference registry, or API-side geometry is introduced.
 
 `utils/storage/calibrations.py` publishes atomic latest snapshots and immutable accepted attempt files, and discovers validated accepted references independently of camera jobs. `GET /api/v1/calibrations` exposes that discovery within the allowed resource root. The job manager provides camera exclusion, stop/timeout cleanup, bounded latest-state SSE, duplicate-request prevention, and stale-data handling. Accepted planes retain millimetres and the depth-camera coordinate definition. Live calibration data uses its own SSE stream only while the calibration page is active; general job events retain small progress payloads. The frontend draws these backend results and does not fit planes.
 
@@ -217,4 +193,6 @@ The same K4ABT frame also supplies a depth-aligned CUSTOM8 body-index map. The n
 
 `utils/storage/masks.py` streams a separate `pdse.body-masks.v1` index and zlib-compressed per-frame maps under `outputs/masks/<source-name>-masks-<run-id>/`. Its index preserves frame identity, per-frame index-to-tracking-ID mappings, row strides, checksums, missing/unavailable states and source/keypoint paths. The original resource name determines the group name; keypoint JSON contains no mask reference. `runtime/offline.py` feeds both writers from one prediction and retains existing frame limits. `runtime/jobs.py` stages child mask output privately, validates correspondence, publishes only after successful child completion, and cleans staging after cancellation or failure. Mask storage introduces no new third-party dependencies. Frame selection, back-region extraction and derived surface artifacts remain outside this inference change.
 
-Job state changes use a condition and bounded latest snapshot in `runtime/jobs.py`. The API exposes these through one SSE connection per client page: progress is pushed without job queries, while completion triggers a fresh task/resource snapshot. A separate completion revision prevents a slow client from losing a completion when several updates coalesce. Completion notifications follow file publication/cleanup; idle streams send keepalive comments rather than repeated requests. Reconnection reads a fresh snapshot instead of persisting an event history.
+Job state changes use a condition and bounded latest snapshot in `runtime/jobs.py`. The API exposes general job changes through one shared SSE connection per client page/service: progress is pushed without job queries, while completion triggers a fresh task/resource snapshot. A separate completion revision prevents a slow client from losing a completion when several updates coalesce. Completion notifications follow file publication/cleanup; idle streams send keepalive comments rather than repeated requests. Reconnection reads a fresh snapshot instead of persisting an event history.
+
+The calibration page additionally opens a dedicated, session-scoped calibration SSE stream for live IMU/point data. It closes that stream on cleanup; this does not add idle job polling.

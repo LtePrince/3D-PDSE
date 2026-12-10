@@ -1,161 +1,217 @@
-# 3D-PDSE 功能设计
+# 3D-PDSE Functional Design
 
-## 1. 系统定位与目标
+## 1. Purpose and Goals
 
-3D-PDSE 是面向医学相关研究与原型验证的人体姿态检测和骨骼估计系统。系统分别支持 RGB 与 RGBD 输入，完成关键点识别、姿态识别、骨架构建和扩展骨骼估计，并为姿态偏移、运动范围及骨骼弯曲程度分析提供基础数据。
+3D-PDSE is a human pose and surface-analysis system for medical research and prototype validation. The current implementation uses RGBD data for keypoint inference, IMU-assisted floor calibration, and single-photo back-surface analysis. RGB inference, pose classification, extended skeletal estimation, and motion metrics remain planned capabilities.
 
-系统以可独立运行和测试的模块交付，可供命令行调用，也可包装为 FastAPI 服务供 3D-VisualPanel 等外部应用使用。本文定义功能与交互边界，不限定算法、模型、设备品牌和具体代码实现。
+The analysis modules run independently of the frontend. Offline keypoint inference is exposed through the public CLI, and FastAPI exposes resource and task operations for applications such as 3D-VisualPanel. This document defines the current scope and future functional goals; implementation details belong in the architecture document. The [Chinese version](features_zh.md) is maintained alongside this document.
 
-### 初版实现范围
+### Current Implementation Scope
 
-初版仅开发第一阶段的基础分析模块，以单人 RGBD 录制数据为输入，打通独立分析模块、命令行调用和结构化结果保存。
+- Inputs: K4A-compatible RGBD MKV recordings and complete RGBD photo folders. Every saved photo contains `color.jpg`, `depth.raw`, `infrared.raw`, and `metadata.json`, including its camera calibration and image layout.
+- Acquisition: Femto Bolt RGBD recording, interval photography with a configurable count, and RGB preview from the same captures. The camera factory validates device and capture configuration before acquisition.
+- Inference: explicit K4ABT CPU/CUDA selection, native joint definitions and orientations, confidence and validity, original frame identities and timestamps, and separate depth-aligned body-index masks from the same prediction.
+- Floor reference: live IMU/depth inspection and stationary-window plane estimation, with immutable accepted calibration files and explicit rejection reasons.
+- Surface analysis: a separate single-photo workflow with Masks, Calibrated back point cloud, Surface contours, and Estimated spinal surface line stages. It reuses existing inference outputs and a frozen accepted floor reference.
+- Invocation and persistence: public `offline` and `serve` CLI commands, FastAPI resource operations, serialized acquisition/inference/calibration/analysis jobs, SSE progress, cancellation, and versioned output groups.
+- Boundaries: PDSE owns algorithms, SDKs, resource I/O, and actual deletion. VisualPanel owns interactive views, playback, browser preferences, hiding, and external path references.
 
-- 输入：RGBD 录制文件及分析所需的标定信息，优先支持已验证的兼容 MKV 记录。
-- 分析：读取对应帧，完成关键点识别及基础骨架结果组织，保留关节置信度或质量等级、有效状态、骨架定义、坐标系与单位。
-- 调用与输出：通过独立模块和命令行重复执行分析，保存带帧标识、采集时间及模型配置的结构化结果；区分无人、部分结果、输入异常和分析失败。
-- 初版不要求完成 RGB 模型、静态图像输入、FastAPI、实时会话、交互式可视化或扩展骨骼与指标分析。
+Pure RGB inference, real-time human pose analysis, recorded-image playback/2D keypoint overlays, video surface analysis and fusion, extended skeletal estimation, posture classification, asymmetry, and general joint-angle/trajectory/range-of-motion metrics remain planned. Annotation means automatic visual annotation; manual annotation, editing, and dataset management are outside the current scope. Sections below distinguish implemented behavior from future requirements.
 
-下文及第 7 节保留完整功能规划和验收目标。后续逐步增加单张 RGB、单组 RGBD 静态数据、自动标注和单次服务调用，再扩展实时相机、连续分析、轨迹及指标。单组 RGBD 静态数据指相互对应的彩色图像、深度图像及必要的标定信息。本文的标注指自动可视化标注，人工标注、编辑与数据集管理不列入当前功能范围。
+## 2. Inputs and Use Cases
 
-## 2. 输入与使用场景
+### 2.1 RGB Path
 
-### 2.1 RGB 路径
+Planned analysis path. The current camera interface can acquire RGB, and acquisition/photo-analysis previews can display it, but no RGB inference model is implemented.
 
-- 接收单张彩色图像、彩色视频或相机实时彩色画面。
-- 识别图像中的人体与二维关键点，输出二维姿态和骨架。
-- 具备相应能力的模型可进一步输出相对三维关键点、三维姿态或骨骼估计；连续输入的轨迹能力按模型和分析流程声明。输出应说明尺度依据、坐标系及估计质量，不支持的能力应明确标记。
-- 区分人体相对坐标下的三维姿态与场景中的绝对位置；无充分尺度或定位依据时，不承诺真实尺寸和全局运动轨迹。
+- Accept a single color image, color video, or live camera color stream.
+- Detect people and 2D keypoints in images, producing 2D poses and skeletons.
+- Models with the relevant capabilities may additionally produce relative 3D keypoints, 3D poses, or skeletal estimates. Trajectory capabilities for continuous input are declared by the model and analysis workflow. Outputs must state their scale basis, coordinate system, and estimated quality; unsupported capabilities must be identified explicitly.
+- Distinguish 3D poses in body-relative coordinates from absolute positions in the scene. Do not promise real dimensions or global motion trajectories without sufficient scale or localization evidence.
 
-### 2.2 RGBD 路径
+### 2.2 RGBD Path
 
-- 接收对应的彩色图像和深度图像，支持已录制数据和 RGBD 相机实时采集。
-- 输入包含帧对应关系、时间信息、深度单位及必要的相机标定信息；系统检查缺失、不同步或无法对齐的数据。
-- 根据方法能力使用深度数据及标定，或联合使用彩色与深度，估计带物理尺度的三维人体关键点及姿态；连续输入的运动轨迹按相应能力提供，不要求所有方法同时使用 RGB 与深度进行融合推理。
-- 分别校验输入数据完整性、模型推理所需数据和标注投影所需数据；彩色画面可用于预览或叠加，不能将缺少某一显示能力等同于核心推理失败。
-- 识别深度缺失、遮挡和异常深度，保留相关质量标记。体表深度观测与内部关节中心估计应有明确区别。
+Current analysis accepts complete photo groups or compatible recordings with the required depth, IR, and calibration. Camera acquisition is implemented separately from offline inference; live acquisition does not imply real-time pose inference. RGBD photos preserve their original row strides and depth units. Saved depth zero remains invalid; display images do not replace raw depth.
 
-### 2.3 主要场景
+- Accept corresponding color and depth images, supporting recorded data and live RGBD camera acquisition.
+- Inputs include frame correspondence, timing information, depth units, and the necessary camera calibration. The system checks for missing, unsynchronized, or unalignable data.
+- Depending on the method, use depth and calibration, or combine color and depth, to estimate 3D human keypoints and poses with physical scale. Motion trajectories for continuous input are provided according to supported capabilities; not every method is required to fuse RGB and depth during inference.
+- Validate input completeness, model inference requirements, and annotation projection requirements separately. Color images may support previews or overlays; the absence of a display capability must not be treated as a core inference failure.
+- Identify missing depth, occlusion, and abnormal depth while retaining the corresponding quality flags. Clearly distinguish observed surface depth from estimated internal joint centers.
 
-- 静态姿势评估：标准站姿、正面、侧面及背面观察。
-- 动态姿态观察：躯干屈伸、侧弯、转动和四肢活动等动作。
-- 离线研究：对图像、视频和 RGBD 记录重复分析与结果对比。
-- 联调与展示：向可视化前端提供同步画面、关键点、骨架和分析结果。
+### 2.3 Main Use Cases
 
-当前范围以单人、单输入源为主，连续输入中保留同一人体的跨帧关联能力。多人分析作为候选扩展，不因底层 SDK 可返回多人而自动纳入验收；多相机融合、跨相机关联与场景定位不属于当前项目范围，如需支持应另行设计。
+- Static posture assessment: standard standing posture and front, side, and back views.
+- Dynamic posture observation: trunk flexion and extension, lateral bending, rotation, and limb movements.
+- Offline research: repeat analysis and compare results for images, videos, and RGBD recordings.
+- Integration and demonstration: provide synchronized images, keypoints, skeletons, and analysis results to the visualization frontend.
 
-## 3. 核心功能
+The current scope targets one input source. Keypoint inference retains every SDK-returned body and its session-scoped tracking ID; VisualPanel can select between returned bodies. Back-surface analysis requires exactly one unambiguous tracked person in a back-facing photo. Cross-session identity, multi-person surface analysis, and explicit loss/redetection trajectory analysis are not implemented. Multi-camera fusion, cross-camera association, and scene localization require a separate design.
 
-### 3.1 人体关键点识别
+## 3. Core Features
 
-- 检测人体，估计头颈、躯干、上肢、骨盆和下肢的关键点。
-- 按模型能力提供二维图像坐标及可用的三维坐标，分别记录置信度或质量等级、可见性及有效状态；模型未提供的信息应标明未知或不支持，不能将这些概念互相替代或伪造默认值。
-- 在连续输入中关联同一人体与关键点，形成带时间信息的运动轨迹，并标记丢失、重新检测和轨迹中断。
-- 对检测失败、局部遮挡和缺失关键点给出明确状态；如进行补全，需标明补全来源。
-- 明确每种输出骨架的关键点名称、左右侧定义、连接关系和版本，避免不同输入路径或模型之间语义混淆。
+### 3.1 Human Keypoint Detection
 
-### 3.2 姿态识别与骨架构建
+Current K4ABT output contains 32-joint 3D depth-camera positions in millimeters, WXYZ orientations, SDK confidence levels, validity, and native topology. Visibility is unavailable. `no_body`, `partial`, and `missing_depth` remain distinct. No project smoothing, completion, or skeletal constraint stage modifies the original model output. Tracking IDs do not constitute a separate trajectory-analysis feature.
 
-- 根据关键点及统一连接关系构建人体骨架，覆盖头颈、躯干、骨盆与四肢。
-- 输出身体节段方向、关节角度和整体姿态描述；支持站立、屈伸、侧弯等预定义姿势或动作状态的识别。
-- 姿态类别需有清晰定义，无法可靠判断时输出未知或低质量状态。
-- 连续输入支持姿态与角度随时间变化的分析，并保留未经平滑与经过处理的数据来源说明。
-- 骨架连接的完整性不等于所有关键点均有有效观测；展示和分析应保留缺失与推断状态。
+The following requirements also cover future models and continuous-analysis extensions:
 
-### 3.3 扩展骨骼估计
+- Detect people and estimate keypoints for the head and neck, torso, pelvis, and upper and lower limbs.
+- Provide 2D image coordinates and available 3D coordinates according to model capabilities. Record confidence or quality levels, visibility, and validity separately. Information not provided by the model must remain explicitly unknown or unsupported; these concepts must not substitute for one another or receive fabricated defaults.
+- Associate the same person and keypoints across continuous input, forming trajectories with timing information and marking loss, redetection, and trajectory discontinuities.
+- Report detection failure, local occlusion, and missing keypoints explicitly. Any completion must identify its source.
+- Define each output skeleton's keypoint names, left/right semantics, connections, and version to avoid semantic ambiguity across input paths or models.
 
-- 在基础人体骨架上，支持进一步估计身体节段、关节中心、骨盆方向、躯干轴线和脊柱参考线等结构。
-- 为扩展点、虚拟关节或拟合曲线记录定义、依据及质量信息，区分观测点、模型推断点和几何构造点。
-- 支持将关键点约束为结构一致的骨架，并记录必要的人体尺度或个体校准信息。
-- 扩展骨骼结构应与基础关键点结果分别输出，允许独立评估和逐步增加能力。
-- 内部骨骼与逐椎体结构属于推断结果，不能将稀疏躯干关键点直接视为真实椎体位置。
+### 3.2 Pose Recognition and Skeleton Construction
 
-### 3.4 姿态与弯曲程度分析
+Current results carry the K4ABT skeleton definition and connections for display. A separate skeleton-construction/estimation module, posture categories, and general joint-angle analysis are planned. The requirements below describe those extensions.
 
-- 支持肩部与骨盆不对称、躯干倾斜、头部前伸、关节活动角度及运动范围等指标。
-- 对具备相应结构估计和数据质量的输入，支持躯干或脊柱参考线的侧向偏移、弯曲角度和曲率等研究指标。
-- 每项指标明确参考平面、计算对象、定义、单位、适用姿势及所需关键点；不满足条件时输出不可计算及原因。
-- 支持单帧测量和时间序列统计，例如角度变化、最大活动幅度及有效数据比例。
-- 体表姿态指标、骨骼模型估计和影像学指标需分别命名；未经对应验证，不将体表弯曲角度命名为临床 Cobb 角，也不自动给出骨骼畸形诊断。
+- Construct a human skeleton from keypoints and a consistent connection definition, covering the head and neck, torso, pelvis, and limbs.
+- Output body-segment directions, joint angles, and overall posture descriptions; support recognition of predefined postures or actions such as standing, flexion and extension, and lateral bending.
+- Define posture categories clearly and report unknown or low-quality states when reliable classification is not possible.
+- Support time-varying pose and angle analysis for continuous input, preserving provenance for both unfiltered and processed data.
+- Complete skeleton connectivity does not imply valid observations for every keypoint. Visualization and analysis must retain missing and inferred states.
 
-## 4. 运行与调用方式
+### 3.3 Extended Skeletal Estimation
 
-### 4.1 独立模块
+Planned. The implemented spinal surface line in Section 3.7 is a depth-derived surface estimate, not an internal skeleton or vertebral reconstruction.
 
-- 核心分析能力可脱离前端与 Web 服务运行。
-- 对 RGB 与 RGBD 提供一致的任务生命周期和结果约定，允许能力与结果字段因输入条件而有所差异。
-- 支持选择输入类型、分析功能、骨架定义及相关配置，保留运行所用配置，便于复现。
-- 相机输入支持选择设备、RGB/RGBD 采集模式及受支持的分辨率、深度模式和帧率；对不支持的配置组合明确报错，不静默切换模式。
-- 连续分析采用有界缓冲，明确等待、背压或丢帧策略，并反馈采集与分析速率、延迟和丢帧情况；不默认承诺固定实时帧率或零延迟。
-- 相机断连、输入切换、会话重启及时间不连续时，重置或隔离相应的跟踪与滤波状态，防止旧结果混入当前分析。
+- Extend the basic human skeleton with estimates of body segments, joint centers, pelvic orientation, trunk axes, spinal reference lines, and related structures.
+- Record definitions, supporting evidence, and quality information for extended points, virtual joints, and fitted curves, distinguishing observations, model estimates, and geometrically constructed points.
+- Support constraining keypoints into a structurally consistent skeleton, recording the necessary body dimensions or individual calibration information.
+- Output extended skeletal structures separately from basic keypoint results so they can be evaluated independently and introduced incrementally.
+- Internal skeletal and individual vertebral structures are estimates. Sparse torso keypoints must not be treated as actual vertebral positions.
 
-### 4.2 命令行调用与测试
+### 3.4 Posture and Bending Analysis
 
-- 支持指定图像、视频或 RGBD 记录，执行分析并将结果保存到指定位置。
-- 支持分析实时相机输入、结束采集和保存会话结果。
-- 支持检查输入完整性、查看运行状态和错误原因。
-- 支持使用固定样例重复运行，检查关键点有效性、结果结构及指标输出；有参考标注时，可评估位置误差、角度误差和重复测量一致性。
-- 保留可选的结果预览或叠加画面输出，用于算法调试和人工检查。
+Planned general posture and motion metrics. Current surface contours, geometric evidence scores, and calibration quality are described separately in Sections 3.5–3.7; they do not establish clinical validity.
 
-### 4.3 FastAPI 服务
+- Support metrics such as shoulder and pelvic asymmetry, trunk inclination, forward head posture, joint angles, and range of motion.
+- For inputs with suitable structural estimates and data quality, support research metrics such as lateral deviations, bending angles, and curvature of trunk or spinal reference lines.
+- Each metric specifies its reference plane, measured object, definition, units, applicable postures, and required keypoints. When requirements are not met, report that the metric cannot be computed and explain why.
+- Support single-frame measurements and time-series statistics such as angle changes, maximum range of motion, and the proportion of valid data.
+- Name surface-posture metrics, skeletal model estimates, and imaging-derived metrics separately. Without the corresponding validation, do not label surface bending angles as clinical Cobb angles or automatically diagnose skeletal deformities.
 
-- 可将核心模块包装为 FastAPI 服务，对外提供与命令行一致的分析能力。
-- 支持提交离线分析任务、查询进度、获取结果和取消任务。
-- 支持创建与结束实时分析会话，查询相机及会话状态，并持续提供结果。
-- 提供可用设备、采集模式、输入类型、模型能力、骨架定义、指标及运行能力的查询。
-- 明确输入错误、设备不可用、分析失败和部分结果等状态，供调用方处理。
-- 服务层负责外部调用和会话管理，核心分析功能不依赖前端页面或 HTTP 请求环境。
+### 3.5 Acquisition and IMU-assisted Floor Calibration
 
-## 5. 输出与数据约定
+- Record RGB/depth/IR and calibration, or capture complete RGBD photos with an interval and requested count. RGB previews reuse acquisition rather than opening another camera. Stopping photography preserves completed photos.
+- Inspect acceleration and angular velocity in IMU axes, source timestamps, depth-camera points, and camera default-down (+Y) tilt relative to gravity. Live tilt assumes a stationary camera.
+- Collect a fresh stationary window, constrain depth-plane estimation with gravity, and report support, residuals, temporal stability, and specific rejection reasons. Save only accepted attempts.
+- Accepted planes use depth-camera coordinates and an up-facing unit normal `n`, a point `p` in mm, and `d = -n dot p` in mm for `n dot x + d = 0`. These define a reusable reference for the camera pose.
+- Snapshot the newest accepted reference once at inference start into `floor_calibration`, preserving original model coordinates. Later calibrations do not alter that snapshot. VisualPanel uses the embedded reference, or a labelled latest-reference fallback for older files, to rotate display coordinates with the camera origin retained.
+- Recalibrate after any camera movement. Orientation mismatch can be reported during a live session; translation is not tracked, and the latest reference is not proof of a pose match. Stop, timeout, and disconnection release the camera and clear live values.
 
-一次分析的结果按适用的任务、会话和帧组织，区分公共必需信息与按能力提供的结果；并非每种模型或分析流程都必须输出所有结果类别。
+### 3.6 Body Masks and Resource Management
 
-| 类别 | 主要内容 | 要求 |
+- Export depth-aligned K4ABT body-index maps from the same prediction as the keypoints. Masks are lossless separate groups with a versioned index, frame/timestamp association, row strides, checksums, and per-frame label-to-tracking-ID mappings.
+- Preserve background, missing depth, and unavailable SDK masks as distinct states. Do not fabricate masks or add mask payloads/paths to keypoint JSON.
+- List and inspect JSON, video, photo, and masks resources; upload complete supported inputs, download files or group ZIPs, and delete the exact confirmed resource through the backend. Photo and mask groups are validated before publication and deletion.
+- Deleting masks preserves their source and keypoint resources. Hiding/restoring and external references belong to browser storage; PDSE creates no corresponding registry and never automatically migrates or cleans user resources.
+
+### 3.7 Single-photo Back-surface Analysis
+
+Surface analysis is a core feature alongside keypoint inference and planned skeletal analysis. It consumes measured depth, existing person masks, reliable torso keypoints, and an accepted floor reference. The current workflow requires one complete, back-facing RGBD photo and exactly one unambiguous tracked person. It performs no new body-tracking inference and opens no live camera or IMU session.
+
+1. **Masks:** validate source/run association, calibration identity, original frame ID/timestamp, image dimensions, checksums, and body mapping. Expose the depth-aligned mask for inspection; the frontend separately reads the original RGB photo.
+2. **Calibrated back point cloud:** project raw depth with its own camera calibration, retain full valid person points and source pixels, and extract a connected visible torso/back candidate using masks, torso geometry, and depth continuity. Preserve original camera coordinates and separately provide floor-aligned coordinates with the camera origin retained and +Y opposite `n`.
+3. **Surface contours:** build a pixel-connected measured surface without closing depth holes; extract gravity-height sections, signed torso-depth contours, and dense horizontal profiles in a fixed torso frame. Preserve full geometry independently of sampled previews.
+4. **Estimated spinal surface line:** derive curvature/prominence candidates from the depth profiles, use skeletal joints only as weak search priors, and constrain a continuous path to supported surface evidence. Label short interpolated intervals and retain gaps. Reject insufficient evidence without substituting a geometric center line.
+
+Freeze input fingerprints and the accepted floor reference at submission. Prefer the reference embedded in keypoints; otherwise freeze the newest accepted reference with an explicit fallback warning. Calibration identity checks do not prove that the photo camera pose matches the saved floor reference.
+
+Persist versioned manifests, per-stage artifacts, parameters, quality, candidate evidence, and rejection diagnostics under `outputs/analyses`. Completed stages remain readable after later failure/cancellation or a service restart; interrupted runs are not resumed automatically. Current records use four-stage v2; old two-stage records are unsupported. A rejected reference estimate keeps completed contours and diagnostics.
+
+Clothing, occlusion, limited visible surface, and camera-pose mismatch limit interpretation. The back candidate is not anatomical part segmentation, and the surface line is not measured vertebral anatomy. Sampling intervals and evidence scores do not establish measurement accuracy or anatomical probabilities. Video frame selection/fusion and asymmetry remain planned extensions of this route.
+
+## 4. Execution and Invocation
+
+### 4.1 Independent Module
+
+Current offline inference and photo surface-analysis workflows are callable from Python without the frontend or HTTP transport. The job manager serializes recording, photography, inference, calibration, and surface analysis. Camera workers use the isolated Orbbec environment; offline inference and surface projection use the Microsoft SDK environment.
+
+The following lifecycle requirements apply to supported workflows; RGB analysis, selectable alternative skeletons, and real-time pose scheduling remain planned:
+
+- Core analysis can run independently of the frontend and web service.
+- Provide consistent task lifecycles and result conventions for RGB and RGBD, allowing capabilities and result fields to differ with input conditions.
+- Support selecting input types, analysis features, skeleton definitions, and relevant configuration. Retain the actual configuration for reproducibility.
+- Camera input supports device selection, RGB/RGBD acquisition modes, and supported resolutions, depth modes, and frame rates. Reject unsupported combinations explicitly rather than silently switching modes.
+- Continuous analysis uses bounded buffering, declares its waiting, backpressure, or frame-dropping policy, and reports acquisition and analysis rates, latency, and dropped frames. Do not promise a fixed real-time frame rate or zero latency by default.
+- Reset or isolate the relevant tracking and filtering state on camera disconnection, input changes, session restarts, or time discontinuities to prevent stale results from entering the current analysis.
+
+### 4.2 Command-Line Invocation and Testing
+
+The public CLI currently provides `offline` for RGBD photo/MKV keypoints and masks, and `serve` for the optional HTTP service. Acquisition, calibration, and surface analysis use internal runtime workers invoked by the API; dedicated public CLI commands for them are not implemented. The following broader command-line capabilities remain goals where they exceed these commands.
+
+- Accept a specified image, video, or RGBD recording, execute analysis, and save results to a specified location.
+- Support analysis of live camera input, stopping acquisition, and saving session results.
+- Support input completeness checks, execution status inspection, and error explanations.
+- Support repeatable runs on fixed examples to check keypoint validity, result structure, and metric output. Where reference annotations exist, evaluate position errors, angle errors, and repeatability.
+- Retain optional result previews or image overlays for algorithm debugging and manual inspection.
+
+### 4.3 FastAPI Service
+
+Current FastAPI operations cover resource I/O, acquisition, offline inference, floor calibration, photo surface analysis, cancellation, job SSE, and a separate live calibration SSE stream. Capabilities report supported input/device choices and file-presence readiness checks; they do not enumerate connected cameras or prove actual SDK/GPU execution. Real-time human analysis sessions and comprehensive model/metric capability discovery remain planned.
+
+- Wrap the core module in a FastAPI service to expose analysis capabilities consistent with the command line.
+- Support submission of offline analysis tasks, progress queries, result retrieval, and cancellation.
+- Support creating and ending real-time analysis sessions, querying camera and session status, and continuously delivering results.
+- Provide queries for available devices, acquisition modes, input types, model capabilities, skeleton definitions, metrics, and execution capabilities.
+- Explicitly report input errors, unavailable devices, analysis failures, and partial results to callers.
+- The service layer handles external calls and session management. Core analysis does not depend on frontend pages or the HTTP request environment.
+
+## 5. Output and Data Conventions
+
+Analysis results are organized by task, session, and frame where applicable, distinguishing common required information from results supplied according to capabilities. Not every model or analysis workflow must output every result category.
+
+| Category | Contents | Requirement |
 | --- | --- | --- |
-| 输入与时间 | 输入类型、任务或会话标识（如适用）、帧标识、采集时间戳；视频保留原始时间轴 | 必需 |
-| 执行与检测状态 | 成功、部分结果、无人、不支持、输入条件不满足或计算失败，以及具体原因 | 必需 |
-| 可复现信息 | 模型或算法版本、实际配置、处理记录及必要的设备信息 | 必需 |
-| 空间定义 | 图像尺寸、坐标原点与轴方向、单位、尺度依据及标定标识 | 存在相应空间数据时必需 |
-| 人体与关键点 | 人体标识、关键点名称、二维或三维坐标，以及模型提供的置信度、可见性和有效状态 | 按能力提供 |
-| 骨架与扩展结构 | 骨架定义及版本、连接关系、身体节段、旋转、模型参数、扩展点或曲线及估计来源 | 按能力提供 |
-| 分析结果 | 姿态状态、关节角度、对齐与弯曲指标、轨迹及不可计算原因 | 按启用功能提供 |
-| 运行质量 | 缺失与异常情况、处理耗时、延迟、丢帧和有效数据比例 | 按输入及运行方式提供 |
+| Input and time | Input type, task or session identity where applicable, frame identity, acquisition timestamps; retain the original video timeline | Required |
+| Execution and detection status | Success, partial results, no person, unsupported, unmet input conditions, or computation failure, with specific reasons | Required |
+| Reproducibility | Model or algorithm version, actual configuration, processing history, and necessary device information | Required |
+| Spatial definition | Image dimensions, coordinate origin and axis directions, units, scale basis, and calibration identity | Required when the corresponding spatial data exists |
+| People and keypoints | Person identities, keypoint names, 2D or 3D coordinates, and model-provided confidence, visibility, and validity | According to capabilities |
+| Skeletons and extended structures | Skeleton definitions and versions, connections, body segments, rotations, model parameters, extended points or curves, and estimation provenance | According to capabilities |
+| Body masks | Depth-image layout, lossless label maps, frame/body association, source/keypoint references, and unavailable states in separate resource groups | Current RGBD inference |
+| Floor reference | Accepted n/p/d, units, camera identity, creation time, quality, and frozen selection/application metadata | When available or required by surface analysis |
+| Surface analysis | Input fingerprints, measured points/pixels, mesh, contours/profiles, surface-line candidates/segments, stage quality, and rejection diagnostics | Current photo workflow |
+| Analysis results | Posture states, joint angles, alignment and bending metrics, trajectories, and reasons a metric is unavailable | According to enabled features |
+| Execution quality | Missing and abnormal data, processing times, latency, dropped frames, and the proportion of valid data | According to input and execution mode |
 
-不同模型保留各自的骨架定义和版本，不强制统一为固定数量的关键点；跨模型映射须有明确的语义对应关系。二维、相对三维和带物理尺度的三维结果应分别标明。
+Each model retains its own skeleton definition and version; no fixed keypoint count is imposed across models. Cross-model mappings require explicit semantic correspondence. Distinguish 2D results, relative 3D results, and 3D results with physical scale.
 
-原始推理结果与平滑、补全、约束后的结果应可区分，后处理结果记录来源和处理配置。置信度、可见性及有效性分别表达；未知或不支持的信息保留明确状态，不将“有坐标”视为“可靠观测”。
+Raw inference results must remain distinguishable from smoothed, completed, or constrained results. Postprocessed results record their provenance and processing configuration. Confidence, visibility, and validity are separate concepts. Preserve explicit unknown or unsupported states rather than treating the existence of coordinates as evidence of reliable observation.
 
-同一帧的画面、深度数据与分析结果应可准确关联。采集时间与处理完成时间应区分记录，避免将推理延迟误认为人体运动时间。
+Images, depth data, and analysis results for the same frame must be accurately associated. Distinguish acquisition times from processing completion times to avoid interpreting inference latency as human motion time.
 
-结果支持保存和导出；原始数据记录应可配置，并保留输入与结果之间的对应关系。涉及人体图像的数据保存与访问范围应由使用者明确控制。
+Results support persistence and export. Raw-data recording must be configurable and retain the correspondence between inputs and results. Users explicitly control the storage and access scope of data containing human images.
 
-## 6. 与 3D-VisualPanel 的边界
+## 6. Boundary with 3D-VisualPanel
 
-- 3D-PDSE 负责采集接入、人体识别、骨骼估计、指标计算及结果管理，并按能力生成可保存的二维标注图和深度预览。
-- 3D-VisualPanel 负责操作入口、画面交互式叠加、图层开关、三维骨架与指标可视化及回放交互；依据后端提供的骨架定义、坐标约定和质量信息展示结果。
-- 系统提供相互关联的画面与结果，以及运行状态、坐标定义和骨架说明，支持前端同步显示。
-- 两个仓库独立维护，通过明确且可版本化的数据约定协作；前端不承担核心姿态分析计算。
+- 3D-PDSE owns acquisition, camera calibration, keypoint/mask inference, surface geometry and line estimation, analysis quality, resource I/O, and actual deletion. Planned skeletal estimation, metrics, and generated 2D annotations/depth previews also belong to PDSE when introduced.
+- 3D-VisualPanel owns operation entry points, playback, layer controls, display coordinate transforms, point-cloud/contour/line visualization, preferences, and browser-local hiding/references. Image overlays and general metric views remain planned. It does not fit floors, extract backs, estimate surface lines, or manufacture analysis metrics.
+- The system provides associated images and results, execution states, coordinate definitions, and skeleton descriptions to support synchronized frontend presentation.
+- The repositories are maintained independently and collaborate through explicit, versionable data contracts. The frontend does not perform core pose-analysis computation.
 
-## Implemented IMU-assisted floor reference
+## 7. Current Acceptance Criteria
 
-The calibration workflow exposes current acceleration, angular velocity, camera default-down (+Y) tilt relative to gravity, and sampled depth-camera point clouds. A fresh stationary window supplies the IMU constraint for depth-plane fitting. Accepted results contain an up-facing unit normal `n`, a point `p` in mm, and `d = -n dot p` in mm for `n dot x + d = 0`, with frame quality and rejection reasons. Only accepted attempts are saved under `outputs/calibrations` (or the configured resource root).
+The current workflows meet the following functional scope:
 
-The camera session is exclusive with recording, photography, and inference. Stop, timeout and disconnection release the camera and clear live values. A saved reference applies to its camera pose; movement requires recalibration. This implementation does not automatically transform skeleton results, track camera translation, or establish absolute measurement accuracy. The diagnostic hardware results are historical evidence; the business workflow needs separate container and physical-camera acceptance.
+- Complete RGBD photos and compatible MKV inputs retain calibration, layout, frame identity, timestamps, units, joint quality, and explicit missing/no-person states through inference.
+- One prediction produces the associated keypoints and separate lossless masks without changing original model coordinates. Interrupted inference preserves pre-existing keypoints and exposes no incomplete mask group as valid. If mask publication fails after keypoint publication, the error identifies the successfully saved keypoint file; the two outputs are not one atomic filesystem transaction.
+- Acquisition validates supported settings, uses one camera for recording/photography and RGB preview, and preserves complete photos when stopped.
+- Calibration accepts a sufficiently supported stationary window and rejects motion or insufficient floor evidence. Stop, timeout, navigation-triggered stop, and disconnection clear live data and release resources.
+- New inference freezes the floor reference once. Surface analysis validates input association and uses its frozen reference, preserving original coordinates and pixels alongside derived results.
+- All four photo stages expose completion, cancellation/failure, or evidence rejection, with earlier complete artifacts and diagnostic reasons retained. Insufficient reference-line evidence produces no substitute curve.
+- Resource operations honor allowed paths and active-job exclusions. Actual deletion affects only the confirmed file/group; hiding and references remain outside the backend.
+- Automated tests cover input/result contracts, simulated task lifecycles, resource publication, and synthetic surface geometry.
 
-## Implemented body-mask inference storage
+## 8. Planned Feature Acceptance
 
-RGBD video and photo inference export depth-aligned K4ABT body-index maps alongside existing keypoint results, using the same model prediction. Each run creates `outputs/masks/<original-resource-name>-masks-<run-id>/`, independently of the keypoint JSON filename. Lossless masks and a versioned index preserve frame/timestamp association, image layout, per-frame tracking-ID mappings, and missing/unavailable states. Keypoint JSON contains no new mask fields. All processed frames are retained under the existing inference frame limit. SDK extraction needs container acceptance; simulated storage and workflow tests do not establish actual mask quality.
+Future RGB and RGBD workflows add input validation, model-specific skeleton results, calibrated annotation display, and suitable independent/CLI/service entry points as those capabilities are introduced. Real-time synchronization, trajectory metrics, and extended skeletal estimation retain the following goals:
 
-Masks also participate in normal resource listing/inspection, complete-folder upload, ZIP download and confirmed group deletion. Upload validates indexed files, decoded sizes, checksums and label mappings before publishing a unique group. Resource metadata exposes source/keypoint paths and completion status for frontend discovery. Deleting a masks group preserves its source and keypoint JSON; hiding and external references remain browser-local. Analysis execution and derived back-surface artifacts are not included in this resource-management step.
-
-The separate Analysis page discovers default resources by filename. Its four-stage photo workflow validates existing masks/keypoints, generates organized depth points, extracts a visible torso/back candidate, applies a frozen floor reference, extracts gravity sections/torso-depth contours, and estimates a spinal surface line from dense depth profiles. Multi-scale curvature and prominence supply candidates; skeletal joints are weak search priors. A continuity-constrained dynamic path and surface reprojection preserve supported segments and mark short interpolation. Insufficient evidence rejects the reference stage while retaining contours and complete diagnostics. Full points, pixel association, mesh, profiles, candidates and quality remain under `outputs/analyses`; previews are independently sampled. Records use v2 only, without rewriting old two-stage runs. Original frame IDs are preserved. No new inference or live camera/IMU session is involved. Video frame selection of 30–60, temporal fusion and asymmetry analysis remain planned. Clothing, occlusion and camera-pose mismatch limit interpretation; synthetic tests do not validate anatomical surface-line accuracy.
-
-## 7. 功能验收要点
-
-完整规划中的单张数据流程验收：RGB 与 RGBD 均可完成输入校验、关键点识别、基础骨架构建、标注展示及结果保存，并能通过独立模块、命令行及单次分析服务调用。三维结果需说明尺度与坐标系，无法估计时明确给出状态和原因。连续输入、轨迹及实时同步等下列能力按后续阶段验收。
-
-- RGB 与 RGBD 两条路径均可独立完成输入、关键点输出、骨架构建和结果保存。
-- 在受支持输入上提供三维骨架；对尺度未知、深度无效或估计失败明确标记。
-- 连续输入可形成关键点与指标时间序列，丢帧和中断可识别。
-- 核心模块可经命令行运行与测试，并可由 FastAPI 调用相同能力。
-- 前端能够根据帧和时间信息同步显示画面及识别结果。
-- 扩展骨骼与弯曲指标的定义、来源及适用条件可追溯；原型完成情况与医学有效性验证分别评估。
+- Both RGB and RGBD paths independently complete input handling, keypoint output, skeleton construction, and result persistence.
+- Supported inputs produce 3D skeletons, with explicit states for unknown scale, invalid depth, or estimation failure.
+- Continuous input can produce keypoint and metric time series, with identifiable frame loss and discontinuities.
+- Core functionality runs and can be tested through the command line, with the same capabilities callable through FastAPI.
+- The frontend can display images and detection results synchronously using frame and timing information.
+- Extended skeletal and bending metrics have traceable definitions, provenance, and applicability. Prototype completion and medical-validity verification are evaluated separately.
