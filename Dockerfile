@@ -28,7 +28,12 @@ COPY docker/azure-kinect.list /etc/apt/sources.list.d/azure-kinect.list
 COPY docker/azure-kinect.pref /etc/apt/preferences.d/azure-kinect
 
 # Body Tracking 1.1.2 requires Sensor SDK 1.4.1 exactly.
+# Its installer ignores ACCEPT_EULA and checks this exact license hash instead.
 RUN apt-get update \
+    && printf '%s\n' \
+        'libk4abt1.1 libk4abt1.1/accept-eula boolean true' \
+        'libk4abt1.1 libk4abt1.1/accepted-eula-hash string 03a13b63730639eeb6626d24fd45cf25131ee8e8e0df3f1b63f552269b176e38' \
+        | debconf-set-selections \
     && ACCEPT_EULA=Y DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libk4a1.4=1.4.1 \
         libk4a1.4-dev=1.4.1 \
