@@ -10,6 +10,10 @@ from pdse.utils.storage.mask_resources import delete_mask_group, mask_group
 from pdse.utils.storage.photos import PHOTO_FILES, photo_metadata
 
 
+RESOURCE_DIRECTORIES = ("json", "videos", "photos", "masks", "calibrations", "analyses", "skeletons", ".jobs")
+MAX_JSON_BYTES = 50 * 1024 * 1024
+
+
 class ResourceLibrary:
     def __init__(self, directory, allowed_roots):
         self.root = Path(directory).resolve()
@@ -17,19 +21,26 @@ class ResourceLibrary:
         self._check_allowed(self.root)
         self._cache = {}
         self.root.mkdir(parents=True, exist_ok=True)
-        for name in ("json", "videos", "photos", "masks", "calibrations", "analyses", ".jobs"):
-            folder = self.root / name
-            if folder.is_symlink():
-                raise ValueError("Resource subdirectories must not be symlinks")
-            folder.mkdir(exist_ok=True)
+        for name in RESOURCE_DIRECTORIES:
+            self.folder(name).mkdir(exist_ok=True)
+
+    def folder(self, name):
+        folder = self.root / name
+        if name not in RESOURCE_DIRECTORIES or folder.is_symlink():
+            raise ValueError("Resource subdirectories must not be symlinks")
+        return folder
 
     def _check_allowed(self, path):
         for root in self.allowed_roots:
             try:
-                path.relative_to(root)
-                return
+                relative = path.relative_to(root)
             except ValueError:
-                pass
+                continue
+            # Neither a private staging file nor the manifest of a published
+            # result group is a standalone keypoint resource for reading/deletion.
+            if ".jobs" in relative.parts or "skeletons" in relative.parts:
+                raise ValueError("Select a public resource outside the job and skeleton directories")
+            return
         raise ValueError("Path is outside the service's allowed roots: {}".format(path))
 
     @staticmethod
@@ -43,7 +54,7 @@ class ResourceLibrary:
         path = original.resolve(strict=True)
         self._check_allowed(path)
         if path.is_dir():
-            if path == self.root or path in [self.root / name for name in ("json", "videos", "photos", "masks", "calibrations", "analyses", ".jobs")]:
+            if path == self.root or path in [self.root / name for name in RESOURCE_DIRECTORIES]:
                 raise ValueError("Select a data group, not a resource directory")
             if (path.parent in (self.root / "photos", self.root / "masks")
                     or (path / "metadata.json").is_file() or (path / "index.json").is_file()):
@@ -121,13 +132,17 @@ class ResourceLibrary:
 
     @staticmethod
     def read_json(path):
-        if path.stat().st_size > 50 * 1024 * 1024:
+        return ResourceLibrary.json_snapshot(path)[1]
+
+    @staticmethod
+    def json_snapshot(path):
+        if path.stat().st_size > MAX_JSON_BYTES:
             raise ValueError("JSON exceeds the 50 MB viewer limit")
-        with path.open() as stream:
-            data = json.load(stream)
+        raw = path.read_bytes()
+        data = json.loads(raw)
         if not isinstance(data, dict) or not isinstance(data.get("frames"), list) or not isinstance(data.get("joint_names"), list) or not isinstance(data.get("bone_list"), list):
             raise ValueError("Not a skeleton result JSON (joint_names, bone_list, frames required)")
-        return data
+        return raw, data
 
     def destination(self, filename, kind, *, stem_suffix=""):
         if kind == "masks":

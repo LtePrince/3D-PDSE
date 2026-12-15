@@ -2,25 +2,33 @@
 
 from contextlib import asynccontextmanager
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import threading
 from tempfile import TemporaryDirectory
+from typing import Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from pdse.api.schemas import AnalysisRequest, FileAction, InferenceRequest, RecordingRequest, PhotoRequest
+from pdse.api.schemas import AnalysisRequest, FileAction, InferenceRequest, RecordingRequest, PhotoRequest, SkeletonRequest
+from pdse.inputs.preview import read_rgb_preview
 from pdse.runtime.jobs import JobManager
+from pdse.types.skeleton import SkeletonFitError
 from pdse.utils.storage.calibrations import list_calibrations
 from pdse.utils.storage.library import ResourceLibrary
 from pdse.utils.storage.mask_resources import MAX_MASK_BYTES, import_mask_archive, mask_archive
 from pdse.utils.storage.photos import MAX_PHOTO_BYTES, import_photo_archive, photo_archive, read_photo
 from pdse.utils.storage.analyses import artifact_path, read_manifest
+from pdse.utils.storage.skel_models import available_templates
+from pdse.utils.storage.skeleton import list_skeletons, skeleton_artifact
 
 
 def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, max_upload_bytes=8 * 1024 ** 3):
@@ -30,6 +38,8 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     jobs = manager or JobManager(os.environ.get("PDSE_MODEL_PATH", "/usr/bin/dnn_model_2_0_op11.onnx"))
     libraries = {}
     library_lock = threading.Lock()
+    # A cancelled browser request can leave an SDK playback read in progress.
+    recording_previews = threading.BoundedSemaphore(2)
 
     def library(directory):
         path = Path(directory).expanduser()
@@ -61,6 +71,19 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     async def not_found(request, error):
         return JSONResponse({"detail": str(error)}, status_code=404)
 
+    @app.exception_handler(SkeletonFitError)
+    async def skeleton_error(request, error):
+        status = 409 if error.code in ("input_changed", "model_unavailable") else 400
+        return JSONResponse({"detail": error.message, "code": error.code, "details": error.details}, status_code=status)
+
+    @app.exception_handler(RequestValidationError)
+    async def request_error(request, error):
+        if request.url.path in ("/api/v1/jobs/skeleton", "/api/v1/skeletons", "/api/v1/skeletons/file"):
+            first = error.errors()[0]
+            message = "{}: {}".format(".".join(map(str, first["loc"])), first["msg"])
+            return JSONResponse({"detail": message, "code": "invalid_request"}, status_code=422)
+        return await request_validation_exception_handler(request, error)
+
     @app.exception_handler(ValueError)
     async def invalid(request, error):
         return JSONResponse({"detail": str(error)}, status_code=400)
@@ -81,7 +104,8 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     def capabilities():
         return {"service": "3D-PDSE", "default_directory": "outputs", "base_directory": str(base),
                 "inference_ready": jobs.model_path.is_file(), "recording_ready": jobs.camera_library.is_file(),
-                "inputs": ["k4a_rgbd_mkv", "rgbd_photo"], "devices": ["cpu", "cuda"]}
+                "inputs": ["k4a_rgbd_mkv", "rgbd_photo"], "devices": ["cpu", "cuda"],
+                "skeleton": {"device": "cuda", "templates": available_templates()}}
 
     @app.get("/api/v1/resources")
     def resources(directory: str = "outputs"):
@@ -134,6 +158,25 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         return jobs.create(store, "analysis", source=store.validate_path(settings.path),
                            masks_path=settings.masks_path, keypoints_path=settings.keypoints_path)
 
+    @app.post("/api/v1/jobs/skeleton", status_code=202)
+    def start_skeleton(settings: SkeletonRequest, directory: str = "outputs"):
+        store = library(directory)
+        return jobs.create(store, "skeleton", source=store.root / settings.path,
+                           **settings.model_dump(exclude={"path"}))
+
+    @app.get("/api/v1/skeletons")
+    def skeletons(directory: str = "outputs", keypoints_sha256: Optional[str] = Query(None, pattern="^[0-9a-f]{64}$"),
+                  frame_id: Optional[int] = Query(None, ge=0), body_id: Optional[int] = Query(None, ge=0, lt=0xffffffff)):
+        runs = list_skeletons(library(directory).folder("skeletons"), keypoints_sha256=keypoints_sha256,
+                              frame_id=frame_id, body_id=body_id)
+        return JSONResponse({"items": runs}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/skeletons/file")
+    def skeleton_file(id: str, artifact: str = "result.json", directory: str = "outputs"):
+        path = skeleton_artifact(library(directory).folder("skeletons"), id, artifact)
+        return FileResponse(path, media_type="application/json" if artifact == "result.json" else "model/obj",
+                            filename=artifact, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/v1/resources/inspect")
     def inspect(path: str, directory: str = "outputs"):
         return library(directory).inspect(path)
@@ -145,10 +188,35 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         return Response(frame.color.data, media_type="image/jpeg",
                         headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/v1/resources/file")
-    def file(path: str, directory: str = "outputs"):
+    @app.get("/api/v1/resources/rgb/preview")
+    def rgb_preview(path: str = Query(..., min_length=1), frame_id: int = Query(..., ge=0, lt=2 ** 63),
+                    timestamp_usec: int = Query(..., ge=0, lt=2 ** 63),
+                    camera_calibration_id: str = Query(..., pattern="^[0-9a-f]{64}$"), directory: str = "outputs"):
         store = library(directory)
-        source = store.validate_path(path)
+        source = store.validate_path(store.root / path)
+        recording = source.is_file() and source.suffix.lower() == ".mkv"
+        if recording and not recording_previews.acquire(blocking=False):
+            raise HTTPException(429, "Recording previews are busy. Retry shortly.")
+        try:
+            data = read_rgb_preview(source, frame_id=frame_id, timestamp_usec=timestamp_usec,
+                                    camera_calibration_id=camera_calibration_id)
+        except RuntimeError as error:
+            raise HTTPException(503, "RGB playback unavailable: {}".format(error)) from error
+        finally:
+            if recording:
+                recording_previews.release()
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/resources/file")
+    def file(path: str, directory: str = "outputs", fingerprint: str = ""):
+        store = library(directory)
+        source = store.validate_path(store.root / path if fingerprint else path)
+        if fingerprint:
+            if fingerprint != "sha256" or not source.is_file() or source.suffix.lower() != ".json":
+                raise ValueError("SHA256 fingerprints are supported only for keypoint JSON")
+            raw, _ = store.json_snapshot(source)
+            return Response(raw, media_type="application/json",
+                            headers={"Cache-Control": "no-store", "ETag": '"' + hashlib.sha256(raw).hexdigest() + '"'})
         if source.is_dir():
             if store.inspect(source)["kind"] == "masks":
                 archive = mask_archive(source)

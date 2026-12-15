@@ -2,27 +2,28 @@
 
 ## 1. Purpose and Goals
 
-3D-PDSE is a human pose and surface-analysis system for medical research and prototype validation. The current implementation uses RGBD data for keypoint inference, IMU-assisted floor calibration, and single-photo back-surface analysis. RGB inference, pose classification, extended skeletal estimation, and motion metrics remain planned capabilities.
+3D-PDSE supports medical research and prototype validation in human pose and surface analysis. It provides RGBD keypoint inference, single-frame SKEL fitting, IMU-assisted floor calibration and single-photo back-surface analysis.
 
-The analysis modules run independently of the frontend. Offline keypoint inference is exposed through the public CLI, and FastAPI exposes resource and task operations for applications such as 3D-VisualPanel. This document defines the current scope and future functional goals; implementation details belong in the architecture document. The [Chinese version](features_zh.md) is maintained alongside this document.
+The analysis modules run independently of the frontend. Python and the CLI support offline keypoint inference and single-frame fitting. FastAPI exposes resources and jobs to 3D-VisualPanel. See the [architecture](../impletement/architecture.md) for implementation details and the [Chinese version](features_zh.md) for the same functional scope.
 
 ### Current Implementation Scope
 
-- Inputs: K4A-compatible RGBD MKV recordings and complete RGBD photo folders. Every saved photo contains `color.jpg`, `depth.raw`, `infrared.raw`, and `metadata.json`, including its camera calibration and image layout.
+- Inputs: K4A-compatible RGBD MKV recordings and complete RGBD photo folders. Every saved photo contains `color.jpg`, `depth.raw`, `infrared.raw`, and `metadata.json`, including its camera calibration and image layout. SKEL fitting reads a saved keypoint JSON file without opening the original media.
 - Acquisition: Femto Bolt RGBD recording, interval photography with a configurable count, and RGB preview from the same captures. The camera factory validates device and capture configuration before acquisition.
 - Inference: explicit K4ABT CPU/CUDA selection, native joint definitions and orientations, confidence and validity, original frame identities and timestamps, and separate depth-aligned body-index masks from the same prediction.
 - Floor reference: live IMU/depth inspection and stationary-window plane estimation, with immutable accepted calibration files and explicit rejection reasons.
 - Surface analysis: a separate single-photo workflow with Masks, Calibrated back point cloud, Surface contours, and Estimated spinal surface line stages. It reuses existing inference outputs and a frozen accepted floor reference.
-- Invocation and persistence: public `offline` and `serve` CLI commands, FastAPI resource operations, serialized acquisition/inference/calibration/analysis jobs, SSE progress, cancellation, and versioned output groups.
+- Fit one person in a photo or recording frame from saved K4ABT observations. Save the fitted joints, skeleton and skin meshes, and fit diagnostics separately from the source.
+- Run `offline`, `skeleton` or `serve` from the CLI. The service serializes jobs and provides progress over SSE, cancellation and versioned results.
 - Boundaries: PDSE owns algorithms, SDKs, resource I/O, and actual deletion. VisualPanel owns interactive views, playback, browser preferences, hiding, and external path references.
 
-Pure RGB inference, real-time human pose analysis, recorded-image playback/2D keypoint overlays, video surface analysis and fusion, extended skeletal estimation, posture classification, asymmetry, and general joint-angle/trajectory/range-of-motion metrics remain planned. Annotation means automatic visual annotation; manual annotation, editing, and dataset management are outside the current scope. Sections below distinguish implemented behavior from future requirements.
+Planned work includes pure RGB inference, real-time pose analysis, continuous RGB playback with 2D overlays, video surface fusion, multi-frame fitting, posture classification, asymmetry and motion metrics. Annotation refers to automatic visualization. Manual editing and dataset management are outside the current scope.
 
 ## 2. Inputs and Use Cases
 
 ### 2.1 RGB Path
 
-Planned analysis path. The current camera interface can acquire RGB, and acquisition/photo-analysis previews can display it, but no RGB inference model is implemented.
+Pure RGB inference is planned. The current system captures color images and serves RGB previews for acquisition, photo analysis and comparison with a selected skeleton.
 
 - Accept a single color image, color video, or live camera color stream.
 - Detect people and 2D keypoints in images, producing 2D poses and skeletons.
@@ -64,7 +65,7 @@ The following requirements also cover future models and continuous-analysis exte
 
 ### 3.2 Pose Recognition and Skeleton Construction
 
-Current results carry the K4ABT skeleton definition and connections for display. A separate skeleton-construction/estimation module, posture categories, and general joint-angle analysis are planned. The requirements below describe those extensions.
+The SDK supplies the original K4ABT topology. Single-frame SKEL fitting produces a separate model skeleton as described in Section 3.3. Posture classification, general joint-angle analysis and time-series analysis remain planned.
 
 - Construct a human skeleton from keypoints and a consistent connection definition, covering the head and neck, torso, pelvis, and limbs.
 - Output body-segment directions, joint angles, and overall posture descriptions; support recognition of predefined postures or actions such as standing, flexion and extension, and lateral bending.
@@ -72,15 +73,16 @@ Current results carry the K4ABT skeleton definition and connections for display.
 - Support time-varying pose and angle analysis for continuous input, preserving provenance for both unfiltered and processed data.
 - Complete skeleton connectivity does not imply valid observations for every keypoint. Visualization and analysis must retain missing and inferred states.
 
-### 3.3 Extended Skeletal Estimation
+### 3.3 Single-frame SKEL Fitting
 
-Planned. The implemented spinal surface line in Section 3.7 is a depth-derived surface estimate, not an internal skeleton or vertebral reconstruction.
+Select one person in one `detected` or `partial` frame of a `pdse.keypoints.v1` photo or recording. The `k4abt-32-v1.1` observation must include joint positions in depth-camera millimeters, confidence and validity. Fitting requires neither a mask nor a point cloud or a precomputed skin mesh.
 
-- Extend the basic human skeleton with estimates of body segments, joint centers, pelvic orientation, trunk axes, spinal reference lines, and related structures.
-- Record definitions, supporting evidence, and quality information for extended points, virtual joints, and fitted curves, distinguishing observations, model estimates, and geometrically constructed points.
-- Support constraining keypoints into a structurally consistent skeleton, recording the necessary body dimensions or individual calibration information.
-- Output extended skeletal structures separately from basic keypoint results so they can be evaluated independently and introduced incrementally.
-- Internal skeletal and individual vertebral structures are estimates. Sparse torso keypoints must not be treated as actual vertebral positions.
+- The current mapping considers 12 positions across both hips, knees, ankles, shoulders, elbows and wrists. Each must be valid with confidence ≥ 2 and have its required proximal joint. At least eight positions must qualify, including both hips, both shoulders, at least one knee and one elbow. The torso geometry must be consistent.
+- SKEL uses the selected template with all ten shape coefficients fixed at zero. The solver fits translation and selected pose parameters to joint positions. It preserves any SDK orientations as metadata. Head rotation relative to the torso and individual body shape are outside the current fit.
+- The result contains 24 model joints and their orientations, the joint tree, and skeleton and skin meshes. The fit preserves the original observations and any floor reference. Joint positions and mesh vertices stay in depth-camera millimeters.
+- Inspect active and excluded joints, per-joint residuals, aggregate errors before and after fitting, warnings and the termination reason. When the pelvis is reliable, the solver reports its error separately. A completed fit can reach the iteration limit. Errors measure agreement with SDK observations and cannot establish anatomical accuracy.
+
+Section 3.7 describes an independent estimate of a line on the visible back surface. Individual shape calibration, pelvic and trunk axis measurements and vertebral or deformity estimates remain future work. Any additional landmarks must record their definition, source and quality.
 
 ### 3.4 Posture and Bending Analysis
 
@@ -107,10 +109,11 @@ Planned general posture and motion metrics. Current surface contours, geometric 
 - Preserve background, missing depth, and unavailable SDK masks as distinct states. Do not fabricate masks or add mask payloads/paths to keypoint JSON.
 - List and inspect JSON, video, photo, and masks resources; upload complete supported inputs, download files or group ZIPs, and delete the exact confirmed resource through the backend. Photo and mask groups are validated before publication and deletion.
 - Deleting masks preserves their source and keypoint resources. Hiding/restoring and external references belong to browser storage; PDSE creates no corresponding registry and never automatically migrates or cleans user resources.
+- Saved fits have a dedicated history and artifact API. A complete fit can be reopened without the original source or model weights. The optional RGB preview requires matching media, frame ID, capture timestamp and camera calibration ID.
 
 ### 3.7 Single-photo Back-surface Analysis
 
-Surface analysis is a core feature alongside keypoint inference and planned skeletal analysis. It consumes measured depth, existing person masks, reliable torso keypoints, and an accepted floor reference. The current workflow requires one complete, back-facing RGBD photo and exactly one unambiguous tracked person. It performs no new body-tracking inference and opens no live camera or IMU session.
+Back-surface analysis runs independently of SKEL fitting. It consumes measured depth, existing person masks, reliable torso keypoints, and an accepted floor reference. The current workflow requires one complete, back-facing RGBD photo and exactly one unambiguous tracked person. It performs no new body-tracking inference and opens no live camera or IMU session.
 
 1. **Masks:** validate source/run association, calibration identity, original frame ID/timestamp, image dimensions, checksums, and body mapping. Expose the depth-aligned mask for inspection; the frontend separately reads the original RGB photo.
 2. **Calibrated back point cloud:** project raw depth with its own camera calibration, retain full valid person points and source pixels, and extract a connected visible torso/back candidate using masks, torso geometry, and depth continuity. Preserve original camera coordinates and separately provide floor-aligned coordinates with the camera origin retained and +Y opposite `n`.
@@ -127,7 +130,7 @@ Clothing, occlusion, limited visible surface, and camera-pose mismatch limit int
 
 ### 4.1 Independent Module
 
-Current offline inference and photo surface-analysis workflows are callable from Python without the frontend or HTTP transport. The job manager serializes recording, photography, inference, calibration, and surface analysis. Camera workers use the isolated Orbbec environment; offline inference and surface projection use the Microsoft SDK environment.
+Python callers can run offline inference, single-frame SKEL fitting and photo surface analysis without the frontend or HTTP. The service shares one active job slot across recording, photography, inference, calibration, fitting and surface analysis. Camera workers use the isolated Orbbec environment. Offline inference and surface projection use the Microsoft SDK environment.
 
 The following lifecycle requirements apply to supported workflows; RGB analysis, selectable alternative skeletons, and real-time pose scheduling remain planned:
 
@@ -140,7 +143,7 @@ The following lifecycle requirements apply to supported workflows; RGB analysis,
 
 ### 4.2 Command-Line Invocation and Testing
 
-The public CLI currently provides `offline` for RGBD photo/MKV keypoints and masks, and `serve` for the optional HTTP service. Acquisition, calibration, and surface analysis use internal runtime workers invoked by the API; dedicated public CLI commands for them are not implemented. The following broader command-line capabilities remain goals where they exceed these commands.
+`offline` produces RGBD keypoints and masks. `pdse skeleton` validates the selected observation and joint constraints before loading SKEL. A fit requires CUDA, a template gender and version, and a new output directory. Pass the recorded ID with `--frame-id` for video and select `--body-id` for multi-person frames. See the [CLI examples](../../README.md#single-frame-skel-fitting). `serve` starts FastAPI. Acquisition, calibration and surface analysis use internal workers. Broader CLI support remains planned.
 
 - Accept a specified image, video, or RGBD recording, execute analysis, and save results to a specified location.
 - Support analysis of live camera input, stopping acquisition, and saving session results.
@@ -150,7 +153,7 @@ The public CLI currently provides `offline` for RGBD photo/MKV keypoints and mas
 
 ### 4.3 FastAPI Service
 
-Current FastAPI operations cover resource I/O, acquisition, offline inference, floor calibration, photo surface analysis, cancellation, job SSE, and a separate live calibration SSE stream. Capabilities report supported input/device choices and file-presence readiness checks; they do not enumerate connected cameras or prove actual SDK/GPU execution. Real-time human analysis sessions and comprehensive model/metric capability discovery remain planned.
+FastAPI supports resources, acquisition, offline inference, floor calibration, photo surface analysis, SKEL fitting, job cancellation and SSE updates. The calibration stream is separate. Capabilities report installed templates by file availability. The worker checks CUDA when fitting. The service does not enumerate connected cameras or provide real-time pose sessions.
 
 - Wrap the core module in a FastAPI service to expose analysis capabilities consistent with the command line.
 - Support submission of offline analysis tasks, progress queries, result retrieval, and cancellation.
@@ -171,6 +174,7 @@ Analysis results are organized by task, session, and frame where applicable, dis
 | Spatial definition | Image dimensions, coordinate origin and axis directions, units, scale basis, and calibration identity | Required when the corresponding spatial data exists |
 | People and keypoints | Person identities, keypoint names, 2D or 3D coordinates, and model-provided confidence, visibility, and validity | According to capabilities |
 | Skeletons and extended structures | Skeleton definitions and versions, connections, body segments, rotations, model parameters, extended points or curves, and estimation provenance | According to capabilities |
+| Single-frame SKEL fit | `pdse.skeleton.v1` in `result.json`, input SHA-256, selected observation, template, mapping, parameters, joints, diagnostics, `skeleton.obj` and `skin.obj` | Each completed fit |
 | Body masks | Depth-image layout, lossless label maps, frame/body association, source/keypoint references, and unavailable states in separate resource groups | Current RGBD inference |
 | Floor reference | Accepted n/p/d, units, camera identity, creation time, quality, and frozen selection/application metadata | When available or required by surface analysis |
 | Surface analysis | Input fingerprints, measured points/pixels, mesh, contours/profiles, surface-line candidates/segments, stage quality, and rejection diagnostics | Current photo workflow |
@@ -187,7 +191,7 @@ Results support persistence and export. Raw-data recording must be configurable 
 
 ## 6. Boundary with 3D-VisualPanel
 
-- 3D-PDSE owns acquisition, camera calibration, keypoint/mask inference, surface geometry and line estimation, analysis quality, resource I/O, and actual deletion. Planned skeletal estimation, metrics, and generated 2D annotations/depth previews also belong to PDSE when introduced.
+- 3D-PDSE owns acquisition, calibration, keypoint and mask inference, SKEL fitting, surface analysis, quality calculations, resource I/O and deletion. Future metrics and generated 2D overlays also belong to PDSE.
 - 3D-VisualPanel owns operation entry points, playback, layer controls, display coordinate transforms, point-cloud/contour/line visualization, preferences, and browser-local hiding/references. Image overlays and general metric views remain planned. It does not fit floors, extract backs, estimate surface lines, or manufacture analysis metrics.
 - The system provides associated images and results, execution states, coordinate definitions, and skeleton descriptions to support synchronized frontend presentation.
 - The repositories are maintained independently and collaborate through explicit, versionable data contracts. The frontend does not perform core pose-analysis computation.
@@ -198,16 +202,17 @@ The current workflows meet the following functional scope:
 
 - Complete RGBD photos and compatible MKV inputs retain calibration, layout, frame identity, timestamps, units, joint quality, and explicit missing/no-person states through inference.
 - One prediction produces the associated keypoints and separate lossless masks without changing original model coordinates. Interrupted inference preserves pre-existing keypoints and exposes no incomplete mask group as valid. If mask publication fails after keypoint publication, the error identifies the successfully saved keypoint file; the two outputs are not one atomic filesystem transaction.
+- Fitting preserves the source JSON. The service checks its SHA-256 at submission and before publication. It publishes a matching result only when all three files are complete. Failed and cancelled jobs leave no published fit. An unreadable or incomplete run does not hide valid history entries.
 - Acquisition validates supported settings, uses one camera for recording/photography and RGB preview, and preserves complete photos when stopped.
 - Calibration accepts a sufficiently supported stationary window and rejects motion or insufficient floor evidence. Stop, timeout, navigation-triggered stop, and disconnection clear live data and release resources.
 - New inference freezes the floor reference once. Surface analysis validates input association and uses its frozen reference, preserving original coordinates and pixels alongside derived results.
 - All four photo stages expose completion, cancellation/failure, or evidence rejection, with earlier complete artifacts and diagnostic reasons retained. Insufficient reference-line evidence produces no substitute curve.
 - Resource operations honor allowed paths and active-job exclusions. Actual deletion affects only the confirmed file/group; hiding and references remain outside the backend.
-- Automated tests cover input/result contracts, simulated task lifecycles, resource publication, and synthetic surface geometry.
+- Tests cover input and output contracts, task lifecycles, publication and synthetic surface geometry. Optional CUDA tests cover synthetic pose recovery, numerical failure and a saved Femto Bolt sample.
 
 ## 8. Planned Feature Acceptance
 
-Future RGB and RGBD workflows add input validation, model-specific skeleton results, calibrated annotation display, and suitable independent/CLI/service entry points as those capabilities are introduced. Real-time synchronization, trajectory metrics, and extended skeletal estimation retain the following goals:
+Future work extends the current single-frame workflow to additional input models, continuous analysis, synchronized overlays and individual skeletal estimates.
 
 - Both RGB and RGBD paths independently complete input handling, keypoint output, skeleton construction, and result persistence.
 - Supported inputs produce 3D skeletons, with explicit states for unknown scale, invalid depth, or estimation failure.

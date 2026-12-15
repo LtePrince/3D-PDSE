@@ -77,7 +77,16 @@ RUN chmod 755 /usr/local/bin/orbbec-exec \
     done \
     && rm /tmp/orbbec-ldd.log
 
+# SKEL uses the container's Python 3.8. The GPU is only needed at runtime.
+RUN python3 -m pip install --no-cache-dir 'numpy==1.24.4' 'scipy==1.10.1' \
+    && python3 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu121 \
+        'torch==2.4.1+cu121' \
+    && python3 -c 'import numpy, scipy.sparse, torch; assert torch.version.cuda == "12.1"; print(numpy.__version__, scipy.__version__, torch.__version__)'
+
 WORKDIR /workspace/3D-PDSE
+
+# The project mount includes the pinned SKEL submodule. Keep weights outside the image.
+ENV PYTHONPATH=/workspace/3D-PDSE/src:/workspace/3D-PDSE/third_party/SKEL
 
 EXPOSE 8000
 

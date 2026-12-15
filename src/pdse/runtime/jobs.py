@@ -8,11 +8,16 @@ import signal
 import shutil
 import subprocess
 import sys
+from tempfile import mkdtemp
 import threading
 import time
 import uuid
 
 from pdse.inputs.recordings import RGBDRecording
+from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
+from pdse.types.skeleton import SkeletonFitError
+from pdse.utils.storage.skel_models import available_templates, model_dir
+from pdse.utils.storage.skeleton import keypoint_snapshot, read_skeleton_result, skeleton_name
 from pdse.utils.storage.photos import read_photo
 from pdse.utils.storage.calibrations import publish_snapshot
 from pdse.utils.storage.masks import SCHEMA as MASKS_SCHEMA, masks_destination
@@ -38,9 +43,11 @@ class JobManager:
         with self.lock:
             if self.closed or self.active:
                 raise RuntimeError("Another capture, inference or analysis job is active; stop it or wait for completion")
-            if kind not in ("recording", "photo", "inference", "calibration", "analysis"):
+            if kind not in ("recording", "photo", "inference", "calibration", "analysis", "skeleton"):
                 raise ValueError("Unknown job kind")
-            if source is not None and not source.exists():
+            if kind == "skeleton":
+                source = library.validate_path(source)
+            elif source is not None and not source.exists():
                 raise FileNotFoundError(source)
             if kind == "inference" and not self.model_path.is_file():
                 raise FileNotFoundError("Body tracking model is missing: {}".format(self.model_path))
@@ -60,6 +67,15 @@ class JobManager:
                 request["id"] = job_id
                 output = library.root / "analyses" / (source.name[:150] + "-analysis-" + job_id[:8])
                 create_run(output, request)
+            elif kind == "skeleton":
+                observation, _, _ = prepare_skeleton(
+                    source, frame_id=options["frame_id"], body_id=options["body_id"],
+                    expected_sha256=options["keypoints_sha256"])
+                template = {"gender": options["gender"], "version": options["version"]}
+                if template not in available_templates():
+                    raise SkeletonFitError("model_unavailable", "The selected SKEL template is unavailable")
+                library.folder(".jobs")
+                output = library.folder("skeletons") / skeleton_name(observation.source_file, job_id)
             else:
                 output = library.destination(source.stem + "-keypoints", "json")
             job = {"id": job_id, "kind": kind, "status": "running", "directory": str(library.root),
@@ -70,6 +86,10 @@ class JobManager:
                    "photo_count": options.get("count", 1) if kind == "photo" else None,
                    "output_ids": []}
             state = {"info": job, "event": threading.Event(), "process": None, "output": output, "library": library}
+            if kind == "skeleton":
+                job.update(**template, frame_id=observation.frame_id, body_id=observation.body_id,
+                           timestamp_usec=observation.timestamp_usec, keypoints_sha256=options["keypoints_sha256"],
+                           skeleton_id=None, error_code=None)
             if kind == "analysis":
                 job.update(analysis_path=str(output), analysis_inputs=request["inputs"], analysis_revision=0,
                            analysis_stage=None, analysis_stages={stage: {"status": "pending", "artifacts": []}
@@ -260,6 +280,42 @@ class JobManager:
         except ProcessLookupError:
             pass
 
+    def _finish_skeleton(self, state, code, log_path):
+        info, library, output = state["info"], state["library"], state["output"]
+        if state["event"].is_set():
+            raise InterruptedError()
+        if code != 0:
+            # A model warning can precede or follow the worker's structured error.
+            for line in reversed(self._tail(log_path).splitlines()):
+                try:
+                    error = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(error, dict) and error.get("status") == "failed"
+                        and isinstance(error.get("code"), str) and isinstance(error.get("message"), str)):
+                    raise SkeletonFitError(error["code"], error["message"])
+            raise SkeletonFitError("worker_failed", "Skeleton worker failed (exit {})".format(code))
+        staged = state["skeleton_staging"] / "result"
+        try:
+            result = read_skeleton_result(staged)
+        except (ValueError, FileNotFoundError) as error:
+            raise SkeletonFitError("invalid_result", "Incomplete or invalid skeleton result") from error
+        source = result["input"]
+        if (source["keypoints_file"] != info["source_path"]
+                or any(source[k] != info[k] for k in ("frame_id", "timestamp_usec", "body_id", "keypoints_sha256"))
+                or any(result["model"][k] != info[k] for k in ("version", "gender"))):
+            raise SkeletonFitError("invalid_result", "Skeleton worker result does not match the request")
+        keypoint_snapshot(library.validate_path(info["source_path"]), info["keypoints_sha256"])
+        with self.lock:
+            # A stop accepted before publication always wins, even after a clean worker exit.
+            if state["event"].is_set():
+                raise InterruptedError()
+            library.folder("skeletons")
+            if output.exists() or output.is_symlink():
+                raise FileExistsError(output)
+            staged.rename(output)
+            info.update(status="completed", skeleton_id=output.name, output_id=library.identity(output), captures_read=1)
+
     def _run(self, state, source, options):
         info, output, library = state["info"], state["output"], state["library"]
         partial = output.with_name("." + output.stem + ".partial.mkv") if info["kind"] == "recording" else output
@@ -291,6 +347,16 @@ class JobManager:
                 if "/opt/orbbec" in environment.get("LD_LIBRARY_PATH", ""):
                     raise ValueError("Start pdse serve in the normal Microsoft SDK environment")
                 command = [sys.executable, "-m", "pdse.runtime.analysis", "--output", str(output)]
+            elif info["kind"] == "skeleton":
+                staging = Path(mkdtemp(dir=library.folder(".jobs"), prefix=info["id"] + ".skeleton-"))
+                state["skeleton_staging"] = staging
+                submodule = Path(package_root).parent / "third_party" / "SKEL"
+                environment["PYTHONPATH"] += os.pathsep + str(submodule)
+                command = [sys.executable, "-B", "-m", "pdse.runtime.skeleton", str(source),
+                           "--frame-id", str(info["frame_id"]), "--body-id", str(info["body_id"]),
+                           "--gender", info["gender"], "--version", info["version"],
+                           "--model-dir", str(model_dir(info["version"])),
+                           "--output", str(staging / "result")]
             else:
                 # This service must be launched in the normal Microsoft SDK environment.
                 if "/opt/orbbec" in environment.get("LD_LIBRARY_PATH", ""):
@@ -331,6 +397,9 @@ class JobManager:
                 code = process.wait()
                 self._read_calibration(state)
                 self._read_analysis(state)
+            if info["kind"] == "skeleton":
+                self._finish_skeleton(state, code, log_path)
+                return
             if info["kind"] == "analysis":
                 manifest = read_manifest(output)
                 if state["event"].is_set() and manifest["status"] != "completed":
@@ -429,7 +498,12 @@ class JobManager:
                 info["status"] = "cancelled"
         except Exception as error:
             with self.lock:
-                info.update(status="failed", error=str(error))
+                if info["kind"] == "skeleton" and state["event"].is_set():
+                    info["status"] = "cancelled"
+                else:
+                    info.update(status="failed", error=str(error))
+                    if info["kind"] == "skeleton":
+                        info["error_code"] = getattr(error, "code", "io_error" if isinstance(error, OSError) else "fit_failed")
             # Keep a failed recording in .jobs for recovery, not in the usable video list.
             if partial.is_file() and info["kind"] == "recording":
                 os.replace(partial, library.root / ".jobs" / partial.name)
@@ -455,8 +529,12 @@ class JobManager:
                 state["snapshot"].with_suffix(".json.tmp").unlink(missing_ok=True)
                 state["command"].unlink(missing_ok=True)
                 state["command"].with_suffix(".json.tmp").unlink(missing_ok=True)
-            state["preview"].unlink(missing_ok=True)
-            state["preview"].with_suffix(".jpg.tmp").unlink(missing_ok=True)
+            if info["kind"] == "skeleton":
+                if state.get("skeleton_staging"):
+                    shutil.rmtree(state["skeleton_staging"], ignore_errors=True)
+            else:
+                state["preview"].unlink(missing_ok=True)
+                state["preview"].with_suffix(".jpg.tmp").unlink(missing_ok=True)
             if info["kind"] == "inference":
                 if state["masks_staging"].exists():
                     shutil.rmtree(state["masks_staging"])

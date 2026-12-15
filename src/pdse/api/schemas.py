@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field, model_validator
 from typing import Literal
 
 from pdse.inputs.cameras.config import CameraConfig
+from pdse.types.config import SKELGender, SKELVersion
 
 
 class FileAction(BaseModel):
@@ -14,6 +15,15 @@ class AnalysisRequest(BaseModel):
     path: str
     masks_path: str
     keypoints_path: str
+
+
+class SkeletonRequest(BaseModel, extra="forbid"):
+    path: str = Field(min_length=1)
+    keypoints_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    frame_id: int = Field(strict=True, ge=0)
+    body_id: int = Field(strict=True, ge=0, lt=0xffffffff)
+    gender: SKELGender
+    version: SKELVersion
 
 
 class InferenceRequest(BaseModel):

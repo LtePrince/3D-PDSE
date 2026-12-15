@@ -1,6 +1,9 @@
 # Generated recordings and analysis results
 /outputs/
 
+# Locally licensed SKEL weights
+/models/skel/
+
 # Python and native build artifacts
 /build/
 /.venv/

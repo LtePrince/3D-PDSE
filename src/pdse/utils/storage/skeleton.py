@@ -1,0 +1,239 @@
+"""Read a keypoint snapshot and publish a separate, complete skeleton result."""
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+from typing import Optional, Tuple
+
+from pdse import __version__
+from pdse.types.config import SKEL_GENDERS, SKEL_VERSIONS
+from pdse.types.skeleton import (SCHEMA, SkeletonFit, SkeletonFitError, TriangleMesh,
+                                 is_depth_camera, is_keypoint_source, is_vector, valid_joint_quality)
+from pdse.utils.storage.analyses import atomic_json
+from pdse.utils.storage.library import MAX_JSON_BYTES
+
+
+MESHES = {"skeleton": "skeleton.obj", "skin": "skin.obj"}
+ARTIFACTS = ("result.json", *MESHES.values())
+
+
+def skeleton_name(source_file: str, job_id: str) -> str:
+    """Use the original capture name even when the recording or photo is offline."""
+    name = Path(source_file.replace("\\", "/")).name
+    if name.lower().endswith(".mkv"):
+        name = name[:-4]
+    name = re.sub(r"[^\w .-]", "_", name).strip(" .")
+    suffix = "-skeleton-" + job_id[:8]
+    # Keep the short ID intact even when exporting a long UTF-8 name as JSON.
+    limit = 255 - len(suffix + ".json")
+    stem = name.encode("utf-8")[:limit].decode("utf-8", "ignore").rstrip(" .")
+    return (stem or "capture") + suffix
+
+
+def _finite_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite number")
+    return value
+
+
+def keypoint_snapshot(path: Path, expected_sha256: Optional[str] = None) -> Tuple[bytes, str]:
+    """Check a viewer selection against the exact bytes to be parsed. CLI files have no viewer limit."""
+    path = Path(path)
+    if expected_sha256 is not None and (
+            path.suffix.lower() != ".json" or not path.is_file() or path.stat().st_size > MAX_JSON_BYTES):
+        raise SkeletonFitError("invalid_input", "Select a keypoint JSON up to 50 MB")
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise SkeletonFitError("input_changed", "Keypoints changed. Reload the result and select the frame again.")
+    return raw, digest
+
+
+def read_keypoints(path: Path, expected_sha256: Optional[str] = None) -> Tuple[dict, str]:
+    raw, digest = keypoint_snapshot(path, expected_sha256)
+    try:
+        data = json.loads(raw, parse_constant=_finite_number, parse_float=_finite_number)
+    except (ValueError, RecursionError) as error:
+        raise SkeletonFitError("invalid_input", "Cannot decode the keypoint JSON") from error
+    if not isinstance(data, dict):
+        raise SkeletonFitError("invalid_input", "Expected a keypoint result object")
+    return data, digest
+
+
+def write_obj(path: Path, mesh: TriangleMesh) -> None:
+    if not mesh.vertices_mm or not mesh.faces:
+        raise SkeletonFitError("invalid_mesh", "An exported mesh must contain vertices and faces")
+    stream = path.open("x", encoding="ascii")
+    try:
+        with stream:
+            stream.write("# PDSE depth_camera mm, X right, Y down, Z forward\n")
+            for point in mesh.vertices_mm:
+                if not is_vector(point):
+                    raise SkeletonFitError("invalid_mesh", "Invalid mesh vertex")
+                stream.write("v {:.9g} {:.9g} {:.9g}\n".format(*point))
+            for face in mesh.faces:
+                if len(face) != 3 or any(type(i) is not int or not 0 <= i < len(mesh.vertices_mm) for i in face):
+                    raise SkeletonFitError("invalid_mesh", "Invalid triangle vertex index")
+                stream.write("f {} {} {}\n".format(*(i + 1 for i in face)))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_geometry(parameters, skeleton):
+    if (parameters["betas_fixed"] is not True or parameters["parameter_frame"] != "skel_solver"
+            or not is_vector(parameters["betas"], 10) or any(parameters["betas"])
+            or not is_vector(parameters["poses_rad"], 46) or not is_vector(parameters["trans_m"])):
+        raise SkeletonFitError("invalid_result", "Invalid B0 SKEL parameters")
+    names, parents = skeleton["joint_names"], skeleton["parents"]
+    positions, rotations = skeleton["joint_positions_mm"], skeleton["joint_orientations"]
+    if (any(not isinstance(v, (tuple, list)) or len(v) != 24 for v in (names, parents, positions, rotations))
+            or not all(map(_text, names)) or len(set(names)) != 24 or parents[0] != -1
+            or any(type(p) is not int or not 0 <= p < i for i, p in enumerate(parents[1:], 1))
+            or not all(map(is_vector, positions))
+            or any(len(m) != 3 or not all(map(is_vector, m)) for m in rotations)):
+        raise SkeletonFitError("invalid_result", "Invalid SKEL joints or topology")
+
+
+def _validate_quality(quality, mapping, optimization):
+    count, rows = quality["constraint_count"], quality["joint_residuals"]
+    if (type(count) is not int or count <= 0 or not isinstance(rows, list) or len(rows) != count
+            or not _text(mapping["version"]) or not isinstance(mapping["excluded"], list)
+            or not isinstance(mapping["active"], list) or len(mapping["active"]) != count
+            or not _text(optimization["termination_reason"]) or not isinstance(optimization["warnings"], list)
+            or not all(map(_text, optimization["warnings"]))):
+        raise SkeletonFitError("invalid_result", "Incomplete SKEL diagnostics")
+    for stage in ("before", "after"):
+        for metric in ("mean_mm", "rmse_mm", "max_mm", "weighted_rmse_mm"):
+            value = quality[stage][metric]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise SkeletonFitError("invalid_result", "Invalid SKEL metric: " + metric)
+
+
+def _validate_manifest(data):
+    try:
+        source, model, obs = data["input"], data["model"], data["observation"]
+        if (data["schema_version"] != SCHEMA or data["status"] != "completed" or data["meshes"] != MESHES
+                or not is_depth_camera(data["coordinates"]) or data["coordinates"]["floor_applied"] is not False):
+            raise SkeletonFitError("invalid_result", "Invalid skeleton format or coordinates")
+        if (not is_keypoint_source(source) or not _text(source["keypoints_file"])
+                or not re.fullmatch("[0-9a-f]{64}", source["keypoints_sha256"])
+                or any(type(source[k]) is not int or source[k] < 0 for k in ("frame_id", "body_id", "timestamp_usec"))
+                or source["body_id"] >= 0xffffffff):
+            raise SkeletonFitError("invalid_result", "Invalid keypoint source")
+        if (not is_depth_camera(obs["coordinates"]) or not isinstance(obs["joint_names"], list)
+                or len(obs["joint_names"]) != 32 or len(set(obs["joint_names"])) != 32
+                or not all(map(_text, obs["joint_names"])) or not valid_joint_quality(
+                    obs["joint_confidences"], obs["joint_validity"], 32)
+                or len(obs["joint_positions"]) != 32 or not all(map(is_vector, obs["joint_positions"]))):
+            raise SkeletonFitError("invalid_result", "Invalid saved joint observation")
+        if (model["name"] != "SKEL" or model["device"] != "cuda"
+                or model["gender"] not in SKEL_GENDERS or model["version"] not in SKEL_VERSIONS
+                or not re.fullmatch("[0-9a-f]{64}", model["weights_sha256"])):
+            raise SkeletonFitError("invalid_result", "Invalid SKEL model")
+        _validate_geometry(data["parameters"], data["skeleton"])
+        _validate_quality(data["quality"], data["mapping"], data["optimization"])
+    except (KeyError, TypeError, OverflowError) as error:
+        raise SkeletonFitError("invalid_result", "Incomplete skeleton result") from error
+
+
+def write_skeleton_result(directory: Path, result: SkeletonFit, provenance: dict) -> dict:
+    manifest = {
+        **provenance,
+        "schema_version": SCHEMA, "pdse_version": __version__, "status": "completed",
+        "model": result.model,
+        "parameters": {"betas": result.betas, "betas_fixed": True, "poses_rad": result.poses,
+                       "trans_m": result.trans_m, "parameter_frame": "skel_solver"},
+        "skeleton": {"joint_names": result.joint_names, "parents": result.parents,
+                     "joint_positions_mm": result.joint_positions_mm,
+                     "joint_orientations": result.joint_orientations},
+        "meshes": dict(MESHES),
+        "quality": result.quality, "optimization": result.optimization,
+    }
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    written = []
+    try:
+        _validate_manifest(manifest)
+        for name, mesh in (("skeleton", result.skeleton_mesh), ("skin", result.skin_mesh)):
+            path = directory / manifest["meshes"][name]
+            write_obj(path, mesh)
+            written.append(path)
+        # Only a published result.json makes the pair of OBJ files a complete result.
+        atomic_json(directory / "result.json", manifest)
+    except BaseException:
+        for path in written:
+            path.unlink(missing_ok=True)
+        if not any(directory.iterdir()):
+            directory.rmdir()
+        raise
+    return manifest
+
+
+def read_skeleton_result(directory: Path) -> dict:
+    """Validate a complete B0.1 group. Never open paths supplied by result.json."""
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError("Expected a regular skeleton directory")
+    for name in ARTIFACTS:
+        info = (directory / name).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise ValueError("Expected a nonempty regular skeleton artifact: " + name)
+        if name == "result.json" and info.st_size > 2 * 1024 ** 2:
+            raise ValueError("Skeleton manifest exceeds 2 MB")
+    try:
+        data = json.loads((directory / "result.json").read_bytes(),
+                          parse_constant=_finite_number, parse_float=_finite_number)
+    except (RecursionError, ValueError) as error:
+        raise ValueError("Cannot decode the skeleton result") from error
+    _validate_manifest(data)
+    return data
+
+
+def _valid_id(name):
+    return _text(name) and not name.startswith(".") and not any(char in name for char in ("/", "\\", "\x00"))
+
+
+def skeleton_artifact(root: Path, run_id: str, artifact: str) -> Path:
+    if not _valid_id(run_id) or artifact not in ARTIFACTS or root.is_symlink():
+        raise ValueError("Invalid skeleton ID or artifact")
+    run = root / run_id
+    read_skeleton_result(run)
+    return run / artifact
+
+
+def list_skeletons(root: Path, *, keypoints_sha256=None, frame_id=None, body_id=None) -> list:
+    if root.is_symlink():
+        raise ValueError("Skeleton directory must not be a symlink")
+    items = []
+    for run in root.iterdir():
+        if not _valid_id(run.name):
+            continue
+        try:
+            data = read_skeleton_result(run)
+            modified = (run / "result.json").stat().st_mtime
+        except (FileNotFoundError, PermissionError, ValueError):
+            continue
+        source = data["input"]
+        if any(value is not None and value != source[key] for key, value in (
+                ("keypoints_sha256", keypoints_sha256), ("frame_id", frame_id), ("body_id", body_id))):
+            continue
+        items.append({
+            "id": run.name, "modified": modified,
+            **{k: source[k] for k in ("keypoints_file", "keypoints_sha256", "frame_id", "timestamp_usec", "body_id")},
+            "gender": data["model"]["gender"], "version": data["model"]["version"],
+            "constraint_count": data["quality"]["constraint_count"],
+            "weighted_rmse_mm": data["quality"]["after"]["weighted_rmse_mm"],
+            "termination_reason": data["optimization"]["termination_reason"],
+        })
+    return sorted(items, key=lambda item: (-item["modified"], item["id"]))

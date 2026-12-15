@@ -1,10 +1,12 @@
-"""CLI entrypoints for offline keypoints and the optional local HTTP service."""
+"""CLI entrypoints for keypoints, single-frame SKEL fitting and the HTTP service."""
 
 import argparse
 from pathlib import Path
 import sys
 
 from pdse import __version__
+from pdse.cli.skeleton import add_skeleton_arguments
+from pdse.runtime import skeleton
 from pdse.runtime.offline import analyze_recording
 from pdse.types.config import K4ABTConfig, OfflineConfig
 
@@ -26,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Accepted floor references (default: calibrations/ under the output resource root)")
     offline.add_argument("--masks-output", type=Path,
                          help="New mask group directory (default: masks/<source>-masks-<hash> under the output resource root)")
+    add_skeleton_arguments(commands.add_parser("skeleton", help="Fit SKEL to one saved K4ABT observation"))
     service = commands.add_parser("serve", help="Run the local VisualPanel HTTP service")
     service.add_argument("--host", default="0.0.0.0")
     service.add_argument("--port", type=int, default=8000)
@@ -38,6 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "skeleton":
+        return skeleton.run(args)
     if args.command == "serve":
         try:
             import uvicorn

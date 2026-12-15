@@ -27,8 +27,18 @@ class RGBDRecording:
         return self._adapter.calibration
 
     def read(self):
+        return self.read_at(self._frame_id)
+
+    def read_at(self, frame_id: int):
+        """Read a capture by its forward-only index, counting even captures without depth."""
         if self._adapter is None:
             raise RuntimeError("Recording is not open")
+        if type(frame_id) is not int or frame_id < self._frame_id:
+            raise ValueError("Expected a capture ID at or after the current position")
+        while self._frame_id < frame_id:
+            if not self._adapter.advance(0):
+                return None
+            self._frame_id += 1
         frame = self._adapter.read(self._frame_id, 0)
         if frame is not None:
             self._frame_id += 1

@@ -1,6 +1,11 @@
-"""Camera-origin, right-handed floor frame matching the existing viewer."""
+"""Spatial transforms for the camera, floor and SKEL solver frames."""
 
 import math
+
+from pdse.types.skeleton import Matrix3, Point3
+
+
+CAMERA_TO_SOLVER = ((1, 0, 0), (0, -1, 0), (0, 0, -1))
 
 
 def dot(a, b):
@@ -32,3 +37,32 @@ def normal_aligned_frame(normal):
 
 def in_frame(point, frame):
     return [dot(point, frame[axis]) for axis in ("x", "y", "z")]
+
+
+def camera_mm_to_skel_m(point: Point3) -> Point3:
+    """Rotate 180 degrees around camera X, preserving handedness and origin."""
+    x, y, z = point
+    return x / 1000, -y / 1000, -z / 1000
+
+
+def skel_m_to_camera_mm(point: Point3) -> Point3:
+    x, y, z = point
+    return x * 1000, -y * 1000, -z * 1000
+
+
+def bone_orientation_to_camera(rotation: Matrix3) -> Matrix3:
+    """Convert a bone-local to model rotation. Only the world basis changes."""
+    x, y, z = rotation
+    return tuple(x), tuple(-v for v in y), tuple(-v for v in z)
+
+
+def kabsch_rotation(source, target):
+    """Align corresponding 3D point tensors by a proper rotation about their centroids."""
+    import torch
+
+    u, singular, vh = torch.linalg.svd((source - source.mean(0)).T @ (target - target.mean(0)))
+    if singular[1] < 1e-8:
+        raise ValueError("Cannot determine a rotation from degenerate points")
+    correction = source.new_ones((3,))
+    correction[2] = torch.linalg.det(vh.T @ u.T).sign()
+    return vh.T @ correction.diag() @ u.T

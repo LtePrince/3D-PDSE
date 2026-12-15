@@ -145,16 +145,22 @@ class SourceAdapter:
             self._native.lib.pdse_source_close(self._handle)
             self._handle = None
 
-    def read(self, frame_id: int, timeout_ms: int) -> Optional[RGBDFrame]:
+    def advance(self, timeout_ms: int) -> bool:
+        """Advance one capture without copying image buffers. False means recording EOF."""
         if not self._handle:
             raise RuntimeError("Input is closed")
         status = self._native.lib.pdse_source_read(self._handle, timeout_ms)
         if status == 0:
-            return None
+            return False
         if status == 2:
             raise TimeoutError("Camera did not deliver a capture within {} ms".format(timeout_ms))
         if status != 1:
             raise self._native.error()
+        return True
+
+    def read(self, frame_id: int, timeout_ms: int) -> Optional[RGBDFrame]:
+        if not self.advance(timeout_ms):
+            return None
         images = []
         for kind in range(3):
             view = _ImageView()

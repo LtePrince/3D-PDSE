@@ -1,8 +1,8 @@
-"""Settings used by the implemented K4ABT analysis path."""
+"""Settings for keypoint inference and single-frame skeletal estimation."""
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional, get_args
 
 
 @dataclass(frozen=True)
@@ -30,3 +30,32 @@ class OfflineConfig:
     def __post_init__(self) -> None:
         if self.max_frames is not None and self.max_frames <= 0:
             raise ValueError("max_frames must be positive")
+
+
+SKELGender = Literal["female", "male"]
+SKELVersion = Literal["1.1.1", "3.0.2"]
+SKEL_GENDERS = get_args(SKELGender)
+SKEL_VERSIONS = get_args(SKELVersion)
+
+
+@dataclass(frozen=True)
+class SKELConfig:
+    model_dir: Path
+    gender: SKELGender
+    version: SKELVersion
+
+    def __post_init__(self) -> None:
+        if self.gender not in SKEL_GENDERS:
+            raise ValueError("Unsupported SKEL gender: " + str(self.gender))
+        if self.version not in SKEL_VERSIONS:
+            raise ValueError("Unsupported SKEL version: " + str(self.version))
+
+    @property
+    def loader_version(self) -> Optional[str]:
+        # SKEL identifies its original, unversioned files by passing None.
+        return None if self.version == "1.1.1" else self.version
+
+    @property
+    def weights_path(self) -> Path:
+        suffix = "_v" + self.loader_version if self.loader_version else ""
+        return self.model_dir / f"skel_{self.gender}{suffix}.pkl"
