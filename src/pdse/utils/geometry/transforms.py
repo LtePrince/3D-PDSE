@@ -66,3 +66,17 @@ def kabsch_rotation(source, target):
     correction = source.new_ones((3,))
     correction[2] = torch.linalg.det(vh.T @ u.T).sign()
     return vh.T @ correction.diag() @ u.T
+
+
+def quaternion_axes(wxyz):
+    """Rotate K4ABT local unit axes into the solver frame, rejecting unusable quaternions."""
+    length = math.hypot(*wxyz)
+    if not 0.9 <= length <= 1.1:
+        return None
+    w, x, y, z = (v / length for v in wxyz)
+    # Columns of C @ R, where C changes the world basis, not the joint's local axes.
+    return (
+        (1 - 2 * (y*y + z*z), -2 * (x*y + w*z), -2 * (x*z - w*y)),
+        (2 * (x*y - w*z), 2 * (x*x + z*z) - 1, -2 * (y*z + w*x)),
+        (2 * (x*z + w*y), -2 * (y*z - w*x), 2 * (x*x + y*y) - 1),
+    )

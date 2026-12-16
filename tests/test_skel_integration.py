@@ -81,11 +81,12 @@ class SKELIntegrationTests(unittest.TestCase):
         original = source.read_bytes()
         forward = SKEL.forward
         meshes = {}
+        fitted_shapes = set()
 
         def checked_forward(model, poses, betas, trans, *args, **kwargs):
             self.assertTrue(poses.is_cuda and betas.is_cuda and trans.is_cuda)
             self.assertFalse(betas.requires_grad)
-            self.assertEqual(betas.tolist(), [[0.0] * 10])
+            fitted_shapes.update(tuple(row) for row in betas.tolist())
             result = forward(model, poses, betas, trans, *args, **kwargs)
             if kwargs.get("skelmesh", True):
                 for name, vertices, faces in (("skin", result.skin_verts, model.skin_f),
@@ -97,17 +98,28 @@ class SKELIntegrationTests(unittest.TestCase):
             fit_skeleton(source, output, self.config, frame_id=frame_id, body_id=body_id)
         self.assertEqual(source.read_bytes(), original)
         result = json.loads((output / "result.json").read_text())
-        self.assertEqual(result["schema_version"], "pdse.skeleton.v1")
+        self.assertEqual(result["schema_version"], "pdse.skeleton.v2")
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["model"]["device"], "cuda")
         self.assertEqual(result["model"]["version"], self.config.version)
         self.assertEqual(result["model"]["gender"], self.config.gender)
         params = result["parameters"]
-        self.assertEqual(params["betas"], [0.0] * 10)
+        self.assertEqual(fitted_shapes, {tuple(params["betas"])})
+        self.assertTrue(params["betas_fixed"])
+        self.assertEqual(len(params["betas"]), 10)
+        limit = 3 if any(row["name"] == "spine_to_head" for row in result["shape"]["segments"]) else 2
+        self.assertTrue(all(abs(value) <= limit for value in params["betas"]))
+        self.assertIn(result["shape"]["source"], ("estimated", "template"))
         self.assertEqual(len(params["poses_rad"]), 46)
         self.assertEqual(len(params["trans_m"]), 3)
         optimization = result["optimization"]
-        root, pose = optimization["stages"]
+        root, torso, limbs, pose = optimization["stages"]
+        self.assertEqual((torso["name"], limbs["name"]), ("torso", "limbs"))
+        self.assertEqual(sorted(optimization["active_pose_indices"] + optimization["frozen_pose_indices"]),
+                         list(range(46)))
+        self.assertEqual(len(optimization["pose_names"]), 46)
+        self.assertIn("angular_residuals", result["quality"])
+        self.assertIn("shoulders", result["quality"])
         self.assertEqual((root["name"], root["constraint_count"], root["active_pose_indices"]), ("root", 4, [0, 1, 2]))
         self.assertEqual((pose["name"], pose["constraint_count"]), ("pose", result["quality"]["constraint_count"]))
         for index in optimization["frozen_pose_indices"]:

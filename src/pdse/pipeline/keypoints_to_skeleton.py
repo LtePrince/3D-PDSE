@@ -6,13 +6,18 @@ from typing import Optional, Tuple
 
 from pdse.inference.keypoints.rgbd.k4abt import JOINT_NAMES
 from pdse.inference.skeleton.skel import SKELModel, check_finite
+from pdse.pipeline.skel_pose_initialization import initial_parameters
 from pdse.pipeline.skel_pose_optimization import optimize
+from pdse.pipeline.skel_shape_optimization import estimate_shape
 from pdse.types.config import SKELConfig
 from pdse.types.skeleton import (CAMERA, JointConstraint, SkeletonFit, SkeletonFitError, SkeletonObservation,
-                                 TriangleMesh, is_depth_camera, is_keypoint_source, is_vector, valid_joint_quality)
+                                 TriangleMesh, is_depth_camera, is_keypoint_source, is_vector, shape_coefficient_limit,
+                                 valid_joint_quality)
+from pdse.utils.geometry.skel_landmarks import estimate_head_alignment
 from pdse.utils.geometry.transforms import (CAMERA_TO_SOLVER, bone_orientation_to_camera, camera_mm_to_skel_m,
                                             skel_m_to_camera_mm)
-from pdse.utils.processing.k4abt_skel import MIN_CONFIDENCE, POSITION_PAIRS, build_constraints, validate_constraints
+from pdse.utils.processing.k4abt_skel import (MIN_CONFIDENCE, POSITION_PAIRS, build_angular_constraints,
+                                             build_constraints, face_landmarks, spine_length_m, validate_constraints)
 from pdse.utils.storage.skeleton import read_keypoints, write_skeleton_result
 
 
@@ -149,17 +154,26 @@ def _pelvis_m(observation):
 
 
 def _residuals(joint_names, observation, constraints, before_mm, after_mm):
-    def residual(source, target, weight):
+    def residual(constraint):
+        source, target = constraint.source_name, constraint.target_name
         observed = observation.positions_mm[observation.joint_names.index(source)]
         index = joint_names.index(target)
         fitted = after_mm[index]
-        return {"source_name": source, "target_name": target, "weight": weight,
-                "observed_mm": observed, "fitted_mm": fitted,
-                "residual_xyz_mm": tuple(x - y for x, y in zip(fitted, observed)),
-                "error_before_mm": math.dist(before_mm[index], observed),
-                "error_after_mm": math.dist(fitted, observed)}
+        reference = observed
+        extra = {}
+        if constraint.landmarks:
+            reference = skel_m_to_camera_mm(constraint.target_m)
+            extra["head_alignment"] = {
+                "target_mm": reference, "offset_mm": tuple(x - y for x, y in zip(reference, observed)),
+                "landmarks": constraint.landmarks, "raw_error_after_mm": math.dist(fitted, observed),
+            }
+        return {"source_name": source, "target_name": target, "weight": constraint.weight,
+                "observed_mm": observed, "fitted_mm": fitted, **extra,
+                "residual_xyz_mm": tuple(x - y for x, y in zip(fitted, reference)),
+                "error_before_mm": math.dist(before_mm[index], reference),
+                "error_after_mm": math.dist(fitted, reference)}
 
-    rows = [residual(c.source_name, c.target_name, c.weight) for c in constraints]
+    rows = [residual(c) for c in constraints]
 
     def summary(field):
         errors = [row[field] for row in rows]
@@ -169,8 +183,16 @@ def _residuals(joint_names, observation, constraints, before_mm, after_mm):
 
     quality = {"constraint_count": len(rows), "joint_residuals": rows,
                "before": summary("error_before_mm"), "after": summary("error_after_mm")}
-    if _pelvis_m(observation) is not None:
-        quality["pelvis_diagnostic"] = residual("PELVIS", "pelvis", 0.0)
+    shoulders = [row for row in rows if row["source_name"].startswith("SHOULDER_")]
+    observed, fitted = ([row[key] for row in shoulders] for key in ("observed_mm", "fitted_mm"))
+    quality["shoulders"] = {
+        "width_error_mm": math.dist(*fitted) - math.dist(*observed),
+        "midpoint_error_mm": math.dist([sum(axis) / 2 for axis in zip(*observed)],
+                                       [sum(axis) / 2 for axis in zip(*fitted)]),
+    }
+    pelvis = _pelvis_m(observation)
+    if pelvis is not None:
+        quality["pelvis_diagnostic"] = residual(JointConstraint("PELVIS", "pelvis", pelvis, 0.0))
     return quality
 
 
@@ -194,16 +216,29 @@ def fit_observation(config: SKELConfig, observation: SkeletonObservation,
     try:
         import torch
 
-        betas = torch.zeros(10, device=model.device, dtype=torch.float32)
-        poses, trans, before, optimization = optimize(model, betas, constraints, _pelvis_m(observation))
+        angular = build_angular_constraints(observation, constraints)
+        alignment = estimate_head_alignment(model, constraints, angular, face_landmarks(observation))
+        betas, shape = estimate_shape(model, constraints, spine_length_m=spine_length_m(observation),
+                                      head_alignment=alignment)
+        if alignment is not None:
+            constraints = alignment.apply(constraints, betas)
+        with torch.no_grad():
+            initial, translation = initial_parameters(model, betas, constraints, angular)
+        poses, trans, before, angles, optimization = optimize(
+            model, betas, initial, translation, constraints, angular)
+        if shape["reason"]:
+            optimization["warnings"].append(shape["reason"])
+        if betas.abs().max() >= shape_coefficient_limit(row["name"] for row in shape["segments"]):
+            optimization["warnings"].append("shape_coefficient_at_limit")
         with torch.no_grad():
             output = model.forward(poses, betas, trans, mesh=True)
-        before_mm = tuple(skel_m_to_camera_mm(p) for p in before.tolist())
+        before_mm = tuple(skel_m_to_camera_mm(p) for p in before.joints[0].tolist())
         check_finite("joint orientations", output.joints_ori)
         if output.joints_ori.shape != (1, 24, 3, 3):
             raise SkeletonFitError("invalid_model", "Expected 24 SKEL joint orientations")
         positions = tuple(skel_m_to_camera_mm(p) for p in output.joints[0].tolist())
         quality = _residuals(model.joint_names, observation, constraints, before_mm, positions)
+        quality["angular_residuals"] = angles.residuals(before, output)
         if quality["after"]["weighted_rmse_mm"] > quality["before"]["weighted_rmse_mm"]:
             raise SkeletonFitError("optimization_failed", "SKEL weighted joint error increased", quality)
         return SkeletonFit(
@@ -213,7 +248,7 @@ def fit_observation(config: SKELConfig, observation: SkeletonObservation,
             joint_orientations=tuple(bone_orientation_to_camera(r) for r in output.joints_ori[0].tolist()),
             skeleton_mesh=_mesh(output.skel_verts, model.skeleton_faces),
             skin_mesh=_mesh(output.skin_verts, model.skin_faces),
-            quality=quality, optimization=optimization,
+            quality=quality, optimization=optimization, shape=shape,
         )
     except (RuntimeError, ArithmeticError, ImportError) as error:
         raise SkeletonFitError("numerical_failure", f"SKEL fitting failed: {error}") from error

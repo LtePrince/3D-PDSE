@@ -11,8 +11,10 @@ from typing import Optional, Tuple
 
 from pdse import __version__
 from pdse.types.config import SKEL_GENDERS, SKEL_VERSIONS
-from pdse.types.skeleton import (SCHEMA, SkeletonFit, SkeletonFitError, TriangleMesh,
-                                 is_depth_camera, is_keypoint_source, is_vector, valid_joint_quality)
+from pdse.types.skeleton import (LEGACY_SCHEMA, SCHEMA, SkeletonFit, SkeletonFitError, TriangleMesh,
+                                 is_depth_camera, is_keypoint_source, is_vector, shape_coefficient_limit,
+                                 valid_joint_quality)
+from pdse.utils.processing.k4abt_skel import MAPPING_VERSION
 from pdse.utils.storage.analyses import atomic_json
 from pdse.utils.storage.library import MAX_JSON_BYTES
 
@@ -91,11 +93,39 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _validate_geometry(parameters, skeleton):
+def _number(value, minimum=-math.inf):
+    return type(value) in (int, float) and math.isfinite(value) and value >= minimum
+
+
+def _valid_progress(record):
+    return (type(record["iterations"]) is int and record["iterations"] >= 0
+            and _number(record["initial_loss"], 0) and _number(record["final_loss"], 0))
+
+
+def _validate_shape(shape, betas, mapping_version):
+    source, reason, segments = shape["source"], shape["reason"], shape["segments"]
+    if (not _valid_progress(shape) or shape["final_loss"] > shape["initial_loss"]
+            or not isinstance(segments, list) or source not in ("estimated", "template")
+            or (source == "estimated" and (reason is not None or not segments))
+            or (source == "template" and (not _text(reason) or any(betas)))):
+        raise SkeletonFitError("invalid_result", "Invalid SKEL shape estimate")
+    for row in segments:
+        if (not _text(row["name"]) or any(not _number(row[key]) or row[key] <= 0
+                for key in ("observed_mm", "template_mm", "estimated_mm", "weight"))
+                or ("sigma_mm" in row and (not _number(row["sigma_mm"]) or row["sigma_mm"] <= 0))):
+            raise SkeletonFitError("invalid_result", "Invalid SKEL shape segment")
+    limit = shape_coefficient_limit(row["name"] for row in segments) if mapping_version == MAPPING_VERSION else 2
+    if any(abs(b) > limit for b in betas):
+        raise SkeletonFitError("invalid_result", "Out-of-range SKEL shape coefficients")
+
+
+def _validate_geometry(parameters, skeleton, schema):
+    betas = parameters["betas"]
     if (parameters["betas_fixed"] is not True or parameters["parameter_frame"] != "skel_solver"
-            or not is_vector(parameters["betas"], 10) or any(parameters["betas"])
+            or not is_vector(betas, 10)
+            or (schema == LEGACY_SCHEMA and any(betas))
             or not is_vector(parameters["poses_rad"], 46) or not is_vector(parameters["trans_m"])):
-        raise SkeletonFitError("invalid_result", "Invalid B0 SKEL parameters")
+        raise SkeletonFitError("invalid_result", "Invalid SKEL parameters")
     names, parents = skeleton["joint_names"], skeleton["parents"]
     positions, rotations = skeleton["joint_positions_mm"], skeleton["joint_orientations"]
     if (any(not isinstance(v, (tuple, list)) or len(v) != 24 for v in (names, parents, positions, rotations))
@@ -117,14 +147,56 @@ def _validate_quality(quality, mapping, optimization):
     for stage in ("before", "after"):
         for metric in ("mean_mm", "rmse_mm", "max_mm", "weighted_rmse_mm"):
             value = quality[stage][metric]
-            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            if not _number(value, 0):
                 raise SkeletonFitError("invalid_result", "Invalid SKEL metric: " + metric)
+
+
+def _validate_pose(optimization):
+    names, stages = optimization["pose_names"], optimization["stages"]
+    active, frozen = optimization["active_pose_indices"], optimization["frozen_pose_indices"]
+    reasons = optimization["frozen_reasons"]
+    if (not isinstance(names, (tuple, list)) or len(names) != 46 or not all(map(_text, names))
+            or len(set(names)) != 46 or not is_vector(optimization["initial_poses"], 46)
+            or not isinstance(stages, list) or not stages
+            or not isinstance(active, (tuple, list)) or not isinstance(frozen, (tuple, list))
+            or any(type(i) is not int for i in (*active, *frozen))
+            or sorted((*active, *frozen)) != list(range(46))
+            or not isinstance(reasons, dict) or set(reasons) != set(map(str, frozen))
+            or not all(map(_text, reasons.values()))):
+        raise SkeletonFitError("invalid_result", "Invalid SKEL pose parameter selection")
+    for stage in stages:
+        if not _text(stage["name"]) or not _text(stage["termination_reason"]) or not _valid_progress(stage):
+            raise SkeletonFitError("invalid_result", "Invalid SKEL optimization stage")
+
+
+def _validate_alignment(quality, mapping):
+    shoulders, angular = quality["shoulders"], quality["angular_residuals"]
+    if (mapping["version"] not in ("k4abt32-skel24.v2", MAPPING_VERSION) or not isinstance(angular, list)
+            or (mapping["version"] == MAPPING_VERSION and quality["constraint_count"] > 13)
+            or not _number(shoulders["width_error_mm"]) or not _number(shoulders["midpoint_error_mm"], 0)):
+        raise SkeletonFitError("invalid_result", "Invalid SKEL alignment diagnostics")
+    for row in quality["joint_residuals"]:
+        if "head_alignment" not in row:
+            continue
+        correction = row["head_alignment"]
+        if (mapping["version"] != MAPPING_VERSION or row["source_name"] != "HEAD" or row["target_name"] != "head"
+                or not is_vector(correction["target_mm"]) or not is_vector(correction["offset_mm"])
+                or not _number(correction["raw_error_after_mm"], 0)
+                or not isinstance(correction["landmarks"], (tuple, list)) or not correction["landmarks"]
+                or not all(map(_text, correction["landmarks"]))):
+            raise SkeletonFitError("invalid_result", "Invalid SKEL head alignment")
+    for row in angular:
+        if (not _text(row["name"]) or row["kind"] not in ("direction", "orientation", "landmark")
+                or not _number(row["weight"]) or row["weight"] <= 0
+                or any(not _number(row[k], 0) or row[k] > 180 for k in ("error_before_deg", "error_after_deg"))):
+            raise SkeletonFitError("invalid_result", "Invalid SKEL angular residual")
 
 
 def _validate_manifest(data):
     try:
         source, model, obs = data["input"], data["model"], data["observation"]
-        if (data["schema_version"] != SCHEMA or data["status"] != "completed" or data["meshes"] != MESHES
+        schema = data["schema_version"]
+        if (schema not in (LEGACY_SCHEMA, SCHEMA) or data["status"] != "completed" or data["meshes"] != MESHES
                 or not is_depth_camera(data["coordinates"]) or data["coordinates"]["floor_applied"] is not False):
             raise SkeletonFitError("invalid_result", "Invalid skeleton format or coordinates")
         if (not is_keypoint_source(source) or not _text(source["keypoints_file"])
@@ -142,8 +214,12 @@ def _validate_manifest(data):
                 or model["gender"] not in SKEL_GENDERS or model["version"] not in SKEL_VERSIONS
                 or not re.fullmatch("[0-9a-f]{64}", model["weights_sha256"])):
             raise SkeletonFitError("invalid_result", "Invalid SKEL model")
-        _validate_geometry(data["parameters"], data["skeleton"])
+        _validate_geometry(data["parameters"], data["skeleton"], schema)
         _validate_quality(data["quality"], data["mapping"], data["optimization"])
+        if schema == SCHEMA:
+            _validate_shape(data["shape"], data["parameters"]["betas"], data["mapping"]["version"])
+            _validate_pose(data["optimization"])
+            _validate_alignment(data["quality"], data["mapping"])
     except (KeyError, TypeError, OverflowError) as error:
         raise SkeletonFitError("invalid_result", "Incomplete skeleton result") from error
 
@@ -152,7 +228,7 @@ def write_skeleton_result(directory: Path, result: SkeletonFit, provenance: dict
     manifest = {
         **provenance,
         "schema_version": SCHEMA, "pdse_version": __version__, "status": "completed",
-        "model": result.model,
+        "model": result.model, "shape": result.shape,
         "parameters": {"betas": result.betas, "betas_fixed": True, "poses_rad": result.poses,
                        "trans_m": result.trans_m, "parameter_frame": "skel_solver"},
         "skeleton": {"joint_names": result.joint_names, "parents": result.parents,
@@ -182,7 +258,7 @@ def write_skeleton_result(directory: Path, result: SkeletonFit, provenance: dict
 
 
 def read_skeleton_result(directory: Path) -> dict:
-    """Validate a complete B0.1 group. Never open paths supplied by result.json."""
+    """Validate a complete v1 or v2 group. Never open paths supplied by result.json."""
     if not stat.S_ISDIR(directory.lstat().st_mode):
         raise ValueError("Expected a regular skeleton directory")
     for name in ARTIFACTS:

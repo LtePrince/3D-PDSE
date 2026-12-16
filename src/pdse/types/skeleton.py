@@ -5,11 +5,17 @@ import math
 from typing import Optional, Tuple
 
 
-SCHEMA = "pdse.skeleton.v1"
+SCHEMA = "pdse.skeleton.v2"
+LEGACY_SCHEMA = "pdse.skeleton.v1"
 CAMERA = {"frame": "depth_camera", "unit": "mm", "x": "right", "y": "down", "z": "forward"}
 Point3 = Tuple[float, float, float]
 Quaternion = Tuple[float, float, float, float]
 Matrix3 = Tuple[Point3, Point3, Point3]
+
+
+def shape_coefficient_limit(segment_names):
+    """Allow a wider shape range only with an independent measurement of trunk length."""
+    return 3.0 if "spine_to_head" in segment_names else 2.0
 
 
 def is_keypoint_source(data) -> bool:
@@ -66,6 +72,19 @@ class JointConstraint:
     target_name: str
     target_m: Point3
     weight: float
+    landmarks: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AngularConstraint:
+    """One axis, a virtual landmark direction, or a complete anatomical frame."""
+    name: str
+    kind: str
+    bone: str
+    target: Tuple[Point3, ...]
+    weight: float
+    axis: Optional[Point3] = None
+    tip: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -92,3 +111,4 @@ class SkeletonFit:
     skin_mesh: TriangleMesh
     quality: dict
     optimization: dict
+    shape: dict

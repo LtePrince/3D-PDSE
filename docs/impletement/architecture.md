@@ -31,14 +31,16 @@ src/pdse/
 ├── inference/keypoints/rgbd/
 │   └── k4abt.py                   # Explicit model and native skeleton definition
 ├── inference/skeleton/
-│   └── skel.py                    # SKEL loading, validation and forward pass
+│   └── skel.py                    # SKEL loading, rest joints and batched forward passes
 ├── analysis/
 │   ├── back_surface.py            # Visible torso/back candidate extraction
 │   ├── back_contours.py           # Height/depth sections and profiles
 │   └── spinal_surface.py          # Surface-evidence candidates and estimated path
 ├── pipeline/
 │   ├── keypoints_to_skeleton.py   # Select one observation, fit and publish
-│   ├── skel_pose_optimization.py  # Initialization, losses and L-BFGS stages
+│   ├── skel_shape_optimization.py # Bounded shape estimation from segment lengths
+│   ├── skel_pose_initialization.py # Torso alignment and limb inverse kinematics
+│   ├── skel_pose_optimization.py  # Robust losses and staged pose optimization
 │   └── back_surface.py            # Explicit four-stage photo workflow
 ├── runtime/
 │   ├── offline.py                 # Photo/MKV -> one prediction -> JSON and masks
@@ -58,6 +60,7 @@ src/pdse/
 │   ├── geometry/
 │   │   ├── floor.py               # Python boundary for the native floor solver
 │   │   ├── transforms.py          # Floor frames, SKEL conversions and Kabsch rotation
+│   │   ├── skel_landmarks.py      # Virtual landmarks and angular residuals
 │   │   ├── surface.py             # Pixel mesh and torso frame
 │   │   ├── contours.py            # Shared-edge marching triangles
 │   │   └── native/
@@ -65,7 +68,8 @@ src/pdse/
 │   │       ├── floor.hpp          # SDK-independent floor estimation
 │   │       └── solve.cpp          # Solver JSON boundary
 │   ├── processing/
-│   │   └── k4abt_skel.py          # Joint mapping, filtering and constraint validation
+│   │   ├── k4abt_skel.py          # Joint centers, directions and SDK orientation checks
+│   │   └── skel_pose_parameters.py # Pose support, limits and prior weights
 │   └── storage/
 │       ├── results.py            # Keypoint JSON publication
 │       ├── photos.py             # Complete photo groups
@@ -95,7 +99,7 @@ These are design locations, not existing modules or a requirement to create plac
 | Shared types | `types/status.py` when additional status contracts are needed |
 | Inputs | `inputs/factory.py`, conventional RGB image/video readers, additional camera drivers and shared camera bases as needed |
 | Keypoint inference | Explicit `inference/keypoints/rgb/<model_name>.py` implementations and shared bases when multiple callers/models require them |
-| Skeletal estimation | Additional constraints, individual shape and multi-frame estimation when supported by the observations |
+| Skeletal estimation | Additional validated landmarks and joint estimation of a shared shape over multiple frames |
 | General analysis | `analysis/angles.py`, `posture.py`, `curvature.py`, `motion.py`, and `statistics.py` for declared pose/motion metrics |
 | Shared orchestration | `pipeline/analyzer.py`, `pipeline/config.py`, and explicit RGB/RGBD workflows when shared composition is needed |
 | Real-time runtime | `runtime/realtime.py` and session lifecycle modules for bounded acquisition/inference scheduling |
@@ -110,7 +114,7 @@ These are design locations, not existing modules or a requirement to create plac
 
 Frame types retain acquisition timestamps and identifiers. Results separately record processing times, model versions, quality, and provenance. Two-dimensional coordinates, relative three-dimensional estimates, and physically scaled three-dimensional positions must remain distinguishable.
 
-`types/skeleton.py` defines `SkeletonObservation`, `JointConstraint`, `TriangleMesh`, `SkeletonFit`, and `SkeletonFitError`. The `pdse.skeleton.v1` output records the original observation separately from model parameters, topology, positions, orientations and residuals.
+`types/skeleton.py` defines `SkeletonObservation`, positional `JointConstraint` and `AngularConstraint` records, `TriangleMesh`, `SkeletonFit` and `SkeletonFitError`. The `pdse.skeleton.v2` output separates the original observation from the shape estimate, model parameters, topology, positions, orientations and residuals. The reader also accepts `pdse.skeleton.v1` results.
 
 ### Inputs and Camera Factories
 
@@ -126,7 +130,7 @@ RGB input may omit depth and depth calibration. RGBD input must preserve stream 
 
 `inference/keypoints/rgbd/k4abt.py` exposes the 32 joints estimated by the Azure Kinect Body Tracking SDK (K4ABT).
 
-`inference/skeleton/skel.py` loads and validates the SKEL model on CUDA. Its differentiable `forward(poses, betas, trans, mesh=False)` evaluates the supplied pose, shape and translation. The fitting pipeline calls it repeatedly to evaluate joint positions and requests the meshes for the final result.
+`inference/skeleton/skel.py` loads and validates the SKEL model on CUDA. Its differentiable `forward(poses, betas, trans, mesh=False)` evaluates one pose, shape and translation. `forward_batch` evaluates multiple pose candidates together. `rest_joints_by_shape` applies the model's anatomical joint regressor to the template and its ten linear shape directions, producing the neutral joint positions for zero and each unit coefficient. The fitting pipeline requests both meshes only for the final result.
 
 Inference has no factories, model registries, or dynamic string-based model loading. Workflows directly import and instantiate the concrete implementations they use. Shared base interfaces describe lifecycle, accepted inputs, output types, and supported capabilities; introduce them when multiple implementations or callers require a common contract.
 
@@ -146,13 +150,17 @@ Current offline inference is organized directly in `runtime/offline.py`: photo/M
 
 `runtime/skeleton.py` delegates to `pipeline/keypoints_to_skeleton.py`. `prepare_skeleton` hashes and parses the same keypoint bytes, then checks the `pdse.keypoints.v1` source, `k4abt-32-v1.1` joint names, raw depth-camera coordinates, IDs and timestamp. Only `detected` or `partial` frames qualify. The selected body needs finite positions, integer confidence values (0–3) and boolean validity flags for all 32 joints. The result preserves optional WXYZ orientations and the floor calibration snapshot for display. The CLI requires a frame ID for recordings and a tracking ID for multiple bodies. `prepare_skeleton` validates the mapping and joint constraints before the fit loads PyTorch or model weights. It reads only the saved keypoints.
 
-`fit_skeleton` reads the input through `prepare_skeleton`, passes the selected observation and constraints to `fit_observation`, and writes a new result group. `fit_observation` works in memory. It loads the model and calls the optimizer in `pipeline/skel_pose_optimization.py`.
+`fit_skeleton` passes the selected observation and constraints to `fit_observation`, then writes a new result group. `fit_observation` builds additional angular constraints and runs the following steps in memory. The floor reference and the depth-derived spinal surface line do not constrain the fit.
 
-The optimizer aligns the rest hips and shoulders with a Kabsch rotation without scaling, initializes translation from a reliable SDK pelvis or both hips, and compares lowered and rest arm poses independently on each side. PyTorch L-BFGS first fits root rotation and translation to both hips and shoulders (up to 30 iterations). The second stage refines them and selected local angles using all active pairs (up to 80 iterations). The loss combines weighted position errors with a pose prior and soft limits on selected angles. Inactive entries of the 46 pose parameters stay at their initial values. The solver has no independent head rotation constraint and keeps the head pose parameters fixed. All ten shape coefficients stay zero. SDK orientations, floor alignment and the depth-derived spinal surface line do not constrain the solver.
+1. **Shape estimation.** `pipeline/skel_shape_optimization.py` fits all ten `betas` with SciPy L-BFGS-B. The bounds are [−2, 2] unless a reliable `spine_to_head` measurement contributes, which allows [−3, 3]. A small CPU solve evaluates segment lengths from the affine rest joints. It uses the thighs, shins, upper arms, forearms and hip width, with lower weights for shoulder width and the distance between the hip and shoulder midpoints. Those two lengths depend on pose. The additional spine measurement follows the SDK hip midpoint, navel, chest, neck and head to reduce foreshortening during bending. The corresponding neutral span ends at the virtual SDK head center for each candidate shape. The solver removes gross outliers, downweights disagreement between sides, scales residuals by nominal segment uncertainty and combines a Cauchy loss with a unit Gaussian prior. It requires support from at least two limb segment types. Insufficient support, an unusable shape basis or a failed estimate selects the zero-coefficient template and records a reason. The estimated or fallback coefficients remain fixed for pose fitting.
+2. **Initialization.** `pipeline/skel_pose_initialization.py` aligns the selected shape's resting hips and shoulders with a Kabsch rotation without scaling. Translation matches the two hip midpoints because SDK `PELVIS` and the SKEL pelvis can have different origins. A short damped inverse kinematics solve uses observed segment directions and batched finite differences. Each limb keeps the lowest weighted position error among valid rest, lowered-arm and inverse kinematics candidates. A head position alone can seed bending and extension. When angular constraints are available, a further damped step refines active angles across the body while holding the root fixed. The solver compares half and full steps with the original candidate, rejecting any increase in weighted position error.
+3. **Pose optimization.** `pipeline/skel_pose_optimization.py` runs four PyTorch L-BFGS stages. The root stage aligns rotation and translation to the hips and shoulders. The torso stage adds supported spine and scapular motion. Limb refinement holds the torso fixed. The final stage jointly refines translation and all active angles. The loss combines robust position and angular terms, joint-specific priors and limits. The optimizer gives shoulders extra weight while the reported position errors retain the original mapping weights. A stage that increases its objective reverts to its starting values.
 
-After optimization, `fit_observation` runs the final forward pass and evaluates residuals. It returns 24 SKEL joint positions and both meshes in depth-camera millimeters, plus rotation matrices from each bone’s local frame to the depth camera. Pose angles and translation remain in solver coordinates (radians and meters). The meshes show the posed template and cannot establish individual bone geometry or a clinical diagnosis.
+After optimization, `fit_observation` runs the final forward pass and evaluates residuals. It returns 24 SKEL joint positions and both meshes in depth-camera millimeters, plus rotation matrices from each bone’s local frame to the depth camera. Pose angles and translation remain in solver coordinates (radians and meters). Single-frame segment lengths cannot uniquely identify all ten coefficients or establish individual bone geometry.
 
-Before/after errors use the same active pairs. A reliable pelvis has a separate diagnostic and carries no weight in the loss or aggregate errors. Residuals measure agreement with SDK estimates. They cannot establish anatomical accuracy. A successful fit may have reached an iteration or evaluation limit, so the result records stage termination reasons and warnings.
+Before/after position errors use the same active pairs, comparing the initialized pose with the final pose. A reliable pelvis **position** has a separate diagnostic and carries no weight in these errors. A compatible pelvis **orientation** can still constrain the root. The result reports angular residuals in degrees, signed shoulder width error (fitted minus observed) and shoulder midpoint distance in millimeters.
+
+If the four stages increase weighted position RMSE, the solver restores the initial constrained joint centers and records `initial_joint_positions_retained`. It can keep the optimized head twist, wrist and foot rotations when together they reduce weighted angular error without moving those centers. Bending and extension move the SKEL head center, so the fallback restores both angles when the head position is constrained. The pipeline rejects a result whose weighted position RMSE still exceeds the initial value after fallback. A completed fit can reach an iteration or evaluation limit. Stage termination reasons and warnings are retained. Small residuals indicate agreement with the SDK and cannot establish anatomical accuracy.
 
 `runtime/jobs.py` serializes recording, photography, inference, calibration, surface-analysis, and skeleton jobs. Acquisition/calibration workers run in an isolated Orbbec process. K4ABT inference and offline surface projection use Microsoft SDK processes. SKEL fitting runs in a separate Python worker with `third_party/SKEL` on its import path. Calibration keeps acquisition responsive while a geometry thread fits immutable windows. Real-time human analysis scheduling, bounded inference queues, frame policies, and latency reporting remain planned and must reuse applicable workflows when introduced.
 
@@ -170,9 +178,19 @@ Tracking, filtering, and historical state belong to an analysis instance or sess
 | `storage` | Serialization and persistence of inputs and analysis results |
 | `rendering` (planned) | Generated annotation images and depth previews; current acquisition JPEGs reuse camera captures |
 
-`utils/geometry/transforms.py` converts camera millimeters to solver meters via `(x, -y, -z) / 1000`, converts fitted geometry and bone orientations back to camera coordinates, and provides the Kabsch rotation used for initialization.
+`utils/geometry/transforms.py` converts camera millimeters to solver meters via `(x, -y, -z) / 1000`, converts fitted geometry and bone orientations back to camera coordinates, and provides the Kabsch rotation used for initialization. `quaternion_axes` normalizes near-unit WXYZ quaternions and rotates the world basis while preserving local axes.
 
-`utils/processing/k4abt_skel.py` maps up to 12 positions to SKEL joint centers. On each side, hip, knee, ankle, shoulder, elbow and wrist map respectively to `femur`, `tibia`, `talus`, `humerus`, `ulna` and `hand`. A joint must be valid with confidence ≥ 2 and have its proximal chain available. A fit requires at least eight active pairs, including both hips, both shoulders, one knee and one elbow. Degenerate torso geometry and inconsistent left/right directions are rejected. The mapping records active weights and exclusion reasons.
+`utils/processing/k4abt_skel.py` maps up to 13 positions to SKEL joint centers, including the optional head. On each side, hip, knee, ankle, shoulder, elbow and wrist map respectively to `femur`, `tibia`, `talus`, `humerus`, `ulna` and `hand`. A joint must be valid with confidence ≥ 2 and have its proximal chain available. A fit requires at least eight active limb pairs, including both hips, both shoulders, one knee and one elbow. Degenerate torso geometry and inconsistent left/right directions are rejected. The mapping records active weights and exclusion reasons.
+
+Mapping `k4abt32-skel24.v3` adds `HEAD` → `head` when the center is consistent with shoulder and available neck geometry. `rest_face_offsets_by_shape` evaluates the nose and bilateral ear or eye landmarks on the 6,890-vertex skin at zero and each unit beta. `estimate_head_alignment` subtracts SKEL head-to-landmark vectors from measured SDK vectors in neutral head coordinates. It uses the verified SDK orientation or a rigid fit of the ears and nose. The mean difference estimates the SKEL origin relative to the SDK origin. The template check rejects shifts of 40 mm or more and deviations of 35 mm or more from the mean. Missing or inconsistent evidence leaves the raw position unchanged.
+
+The shape stage subtracts the offset from the neutral SKEL head to predict the SDK center. After choosing betas, the pose stage rotates the offset into solver coordinates and adds it to the raw SDK center. The initializer, optimizer and residual calculation share this target. The HEAD residual retains `observed_mm` and `fitted_mm`. Its optional `head_alignment` records the camera-frame target and offset in millimeters, the contributing landmarks and the original center-to-center distance. Older v2 mappings remain readable with the original coefficient bounds.
+
+The mapping also builds directions, virtual landmarks and full orientation frames. The position count excludes these angular observations. A joint without a matching SKEL center may still supply a direction. For example, the SDK clavicle starts closer to the body midline than the SKEL scapula. `utils/geometry/skel_landmarks.py` compares clavicle-to-shoulder direction with a ray from a virtual thorax attachment to the humerus. The ankle-to-foot ray targets the SKEL metatarsal joint. Hand and thumb directions help distinguish wrist motion from forearm rotation.
+
+SDK and SKEL local axes differ. The mapping checks the spine and head axes against observed longitudinal and lateral or facial directions, then reorders compatible SDK axes into the SKEL neutral convention. Foot orientation also requires a side-dependent sign correction and consistency with the observed foot direction. When a full frame is unavailable the solver can use supported point directions. The predicted rotation is measured relative to that bone's neutral orientation for the chosen shape. These checks do not provide a subject-specific calibration.
+
+`utils/processing/skel_pose_parameters.py` selects active entries from all 46 pose parameters and supplies limits and prior weights. For example, head twist needs a face direction or validated head frame, and toe flexion needs a compatible foot frame. Unsupported parameters retain their initial values. The result records their indices and reasons in `optimization.frozen_reasons`. An active parameter may still be weakly constrained or coupled to other angles.
 
 Pure calculations use functions where suitable. SDK resources and temporal processing may require stateful objects; placing them under `utils` does not make them global or stateless. Native SDK handles remain within adapters, and external callers receive project data types with explicit ownership rules for any shared buffers.
 
@@ -200,7 +218,7 @@ The API manages external calls and delegates task and session execution to `runt
 
 The CLI and FastAPI both support RGBD photo and MKV inference with masks. Both can fit SKEL to one saved observation. FastAPI also exposes camera recording, interval photography, live and saved RGB previews, IMU-assisted floor calibration and four-stage single-photo surface analysis. The service manages resources and reports serialized task updates through SSE.
 
-RGB-only inference, real-time human analysis, video surface fusion, individual shape fitting, multi-frame fitting and general posture/motion metrics remain planned.
+RGB-only inference, real-time human analysis, video surface fusion, multi-frame shape and pose fitting and general posture/motion metrics remain planned.
 
 ## Implemented VisualPanel boundary
 
@@ -212,7 +230,9 @@ The optional `api/app.py` and `api/schemas.py` expose file listing/inspection/re
 
 `utils/storage/skeleton.py` writes `skeleton.obj` and `skin.obj` to a new directory and atomically publishes `result.json` last. The CLI uses its requested output directory. Service workers stage under `.jobs`. Before publication, `runtime/jobs.py` validates the group, matches the source path, digest, frame, timestamp, body and template to the request, and rechecks the source digest. Under the job lock it checks cancellation and destination availability, then renames the group to `skeletons/<capture>-skeleton-<short-id>`. The name uses the sanitized original capture basename without `.mkv` and the first eight characters of the job ID. The job reports the directory name as `skeleton_id` and cleans staging before the completion event.
 
-`GET /api/v1/skeletons` lists complete CLI and service runs under `skeletons` newest first, optionally filtered by `keypoints_sha256`, `frame_id` and `body_id`. Both discovery and `GET /api/v1/skeletons/file` validate the `pdse.skeleton.v1` manifest (up to 2 MiB) and require all three artifacts to be nonempty regular files. The list skips incomplete, invalid or inaccessible entries. The manifest requires a positive constraint count matching the active mapping and residual counts. The minimum of eight applies when preparing a fit. The file endpoint accepts a directory `id` and only `result.json` (default), `skeleton.obj` or `skin.obj`. Generic resource operations exclude staging and published skeleton files. The [usage guide](../../README.md#single-frame-skel-fitting) describes the client contract.
+`GET /api/v1/skeletons` lists complete CLI and service runs under `skeletons` newest first, optionally filtered by `keypoints_sha256`, `frame_id` and `body_id`. Both discovery and `GET /api/v1/skeletons/file` validate the manifest (up to 2 MiB) and require all three artifacts to be nonempty regular files. The list skips incomplete, invalid or inaccessible entries. The manifest requires a positive constraint count matching the active position mapping and residual counts. The minimum of eight applies when preparing a fit. The file endpoint accepts a directory `id` and only `result.json` (default), `skeleton.obj` or `skin.obj`. Generic resource operations exclude staging and published skeleton files. The [usage guide](../../README.md#single-frame-skel-fitting) describes the client contract.
+
+The CLI arguments and HTTP submission fields are unchanged. Neither interface requests height or weight. New writes use `pdse.skeleton.v2`. In v2, `parameters.betas_fixed` means the pose optimizer holds the ten coefficients fixed. `shape.source` distinguishes an estimate with segment diagnostics from a template fallback with a reason. The reader also validates v1 runs, which require ten fixed zero coefficients. VisualPanel's **FIT QUALITY** button opens the diagnostics dialog for either version. The backend supplies all fit metrics, including the v2 shoulder and angular errors, shape estimate, stage losses and pose parameter states.
 
 `pipeline/back_surface.py` implements the explicit single-photo workflow: validate existing inference resources, retain original frame/body identity, freeze inputs and the accepted floor reference, project depth, select the torso candidate, and publish results. It directly uses `utils/adapters/k4a/geometry.py` and `analysis/back_surface.py`; API handlers contain no geometry. `runtime/analysis.py` runs the workflow in an isolated Microsoft SDK process through the existing serialized job manager. Video selection and fusion will be separate modules around this reusable photo workflow.
 

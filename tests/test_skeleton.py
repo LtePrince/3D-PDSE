@@ -15,7 +15,6 @@ from pdse.cli.main import main as cli_main
 from pdse.inference.keypoints.rgbd.k4abt import BONE_LIST, JOINT_NAMES
 from pdse.inference.skeleton.skel import SKELModel
 from pdse.pipeline.keypoints_to_skeleton import _residuals, fit_skeleton, prepare_skeleton, select_observation
-from pdse.pipeline.skel_pose_optimization import active_pose_indices
 from pdse.runtime.skeleton import main
 from pdse.types.config import SKELConfig
 from pdse.types.skeleton import SkeletonFit, SkeletonFitError, TriangleMesh
@@ -23,7 +22,8 @@ from pdse.utils.geometry.transforms import (
     CAMERA_TO_SOLVER, bone_orientation_to_camera, camera_mm_to_skel_m, cross, dot, skel_m_to_camera_mm,
 )
 from pdse.utils.processing.k4abt_skel import build_constraints, validate_constraints
-from pdse.utils.storage.skeleton import read_keypoints, write_obj, write_skeleton_result
+from pdse.utils.processing.skel_pose_parameters import active_pose_indices
+from pdse.utils.storage.skeleton import read_keypoints, read_skeleton_result, write_obj, write_skeleton_result
 
 
 def photo():
@@ -77,8 +77,15 @@ def sample_fit():
         joint_names=joint_names, parents=(-1,) + (0,) * 23,
         joint_positions_mm=tuple(positions), joint_orientations=(CAMERA_TO_SOLVER,) * 24,
         skeleton_mesh=triangle, skin_mesh=triangle,
-        quality=_residuals(joint_names, observation, constraints, positions, positions),
-        optimization={"termination_reason": "iteration_limit", "warnings": []},
+        quality={**_residuals(joint_names, observation, constraints, positions, positions), "angular_residuals": []},
+        shape={"source": "template", "reason": "insufficient_segments", "segments": [],
+               "iterations": 0, "initial_loss": 0, "final_loss": 0},
+        optimization={"termination_reason": "iteration_limit", "warnings": [],
+                      "pose_names": [f"pose_{i}" for i in range(46)], "initial_poses": [0.0] * 46,
+                      "active_pose_indices": (0, 1, 2), "frozen_pose_indices": tuple(range(3, 46)),
+                      "frozen_reasons": {str(i): "missing_observation" for i in range(3, 46)},
+                      "stages": [{"name": "root", "iterations": 2, "initial_loss": 1, "final_loss": 0.5,
+                                  "termination_reason": "iteration_limit"}]},
     )
 
 
@@ -175,7 +182,7 @@ class MappingTests(unittest.TestCase):
     def test_full_observation_activates_only_supported_pose_parameters(self):
         constraints, _ = build_constraints(select_observation(self.data))
         self.assertEqual(active_pose_indices(constraints),
-                         (0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 17, 18, 22, 29, 30, 31, 32, 39, 40, 41, 42))
+                         (0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 17, 18, 22, 26, 27, 29, 30, 31, 32, 36, 37, 39, 40, 41, 42))
 
     def test_partial_body_masks_unreliable_and_unsupported_distal_joints(self):
         self.data["frames"][0]["status"] = "partial"
@@ -191,7 +198,7 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(len(constraints), 8)
         validate_constraints(constraints)
         active = active_pose_indices(constraints)
-        self.assertEqual(active, (0, 1, 2, 3, 4, 17, 18, 22, 29, 31, 39, 40, 41, 42))
+        self.assertEqual(active, (0, 1, 2, 3, 4, 17, 18, 22, 26, 27, 29, 31, 36, 37, 39, 40, 41, 42))
         with self.assertRaises(SkeletonFitError) as error:
             validate_constraints(tuple(c for c in constraints if c.source_name != "WRIST_LEFT"))
         self.assertEqual(error.exception.code, "insufficient_constraints")
@@ -276,8 +283,10 @@ class SkeletonPipelineTests(unittest.TestCase):
         result = json.loads((self.output / "result.json").read_text())
         self.assertEqual(result["input"]["keypoints_sha256"], hashlib.sha256(self.original).hexdigest())
         self.assertEqual(result["input"]["timestamp_usec"], 123456)
-        self.assertEqual(result["schema_version"], "pdse.skeleton.v1")
-        self.assertEqual(result["mapping"]["version"], "k4abt32-skel24.v1")
+        self.assertEqual(result["schema_version"], "pdse.skeleton.v2")
+        self.assertEqual(result["mapping"]["version"], "k4abt32-skel24.v3")
+        self.assertEqual(result["shape"]["source"], "template")
+        self.assertEqual(result["quality"]["shoulders"], {"width_error_mm": 0, "midpoint_error_mm": 5})
         self.assertEqual(result["parameters"]["betas"], [0] * 10)
         self.assertTrue(result["parameters"]["betas_fixed"])
         self.assertEqual(len(result["skeleton"]["joint_positions_mm"]), 24)
@@ -347,11 +356,86 @@ class SkeletonStorageTests(unittest.TestCase):
         invalid_face = replace(fit.skin_mesh, faces=((0, 1, 3),))
         invalid_vertex = replace(fit.skin_mesh, vertices_mm=((math.nan, 0, 0),))
         for invalid in (replace(fit, betas=(1.0,) + (0.0,) * 9), replace(fit, poses=(0,) * 45),
+                        replace(fit, shape={**fit.shape, "reason": None}),
                         replace(fit, skin_mesh=invalid_face), replace(fit, skin_mesh=invalid_vertex),
                         replace(fit, quality={"rmse_mm": math.inf})):
             with self.assertRaises(ValueError):
                 write_skeleton_result(self.output, invalid, self.provenance)
             self.assertFalse(self.output.exists())
+
+    def test_legacy_read_accepts_only_fixed_zero_betas_without_v2_fields(self):
+        write_skeleton_result(self.output, sample_fit(), self.provenance)
+        path = self.output / "result.json"
+        data = json.loads(path.read_text())
+        data["schema_version"] = "pdse.skeleton.v1"
+        data["mapping"]["version"] = "k4abt32-skel24.v1"
+        del data["shape"], data["quality"]["shoulders"], data["quality"]["angular_residuals"]
+        data["optimization"] = {"termination_reason": "iteration_limit", "warnings": []}
+        path.write_text(json.dumps(data))
+        self.assertEqual(read_skeleton_result(self.output), data)
+        for key, value in (("betas_fixed", False), ("betas", [0.01] + [0] * 9), ("betas", [0] * 9)):
+            with self.subTest(key=key):
+                original, data["parameters"][key] = data["parameters"][key], value
+                path.write_text(json.dumps(data))
+                with self.assertRaises(SkeletonFitError):
+                    read_skeleton_result(self.output)
+                data["parameters"][key] = original
+
+    def test_v2_preserves_estimated_shape_and_checks_every_diagnostic_group(self):
+        fit = sample_fit()
+        angle = {"name": "head", "kind": "orientation", "weight": 0.25,
+                 "error_before_deg": 32, "error_after_deg": 4}
+        segment = {"name": "thigh_l", "observed_mm": 410, "template_mm": 400, "estimated_mm": 409, "weight": 1}
+        fit = replace(fit, betas=(-2, 2) + (0,) * 8,
+                      shape={"source": "estimated", "reason": None, "segments": [segment],
+                             "iterations": 5, "initial_loss": 6.2, "final_loss": 4.1},
+                      quality={**fit.quality, "angular_residuals": [angle],
+                               "shoulders": {"width_error_mm": -3, "midpoint_error_mm": 5}})
+        write_skeleton_result(self.output, fit, self.provenance)
+        data = read_skeleton_result(self.output)
+        self.assertEqual(data["shape"], fit.shape)
+        self.assertEqual(data["parameters"]["betas"], list(fit.betas))
+        self.assertTrue(data["parameters"]["betas_fixed"])
+        self.assertEqual(data["quality"]["angular_residuals"], [angle])
+        self.assertEqual(data["quality"]["shoulders"]["width_error_mm"], -3)
+
+        opt, quality, shape = data["optimization"], data["quality"], data["shape"]
+        for record, field, value in (
+            (data, "schema_version", "pdse.skeleton.v3"), (data["mapping"], "version", "k4abt32-skel24.v1"),
+            (data["parameters"], "betas_fixed", False), (data["parameters"], "betas", [2.01] + [0] * 9),
+            (shape, "source", "other"), (shape, "reason", "unexpected"), (shape, "segments", []),
+            (shape, "iterations", True), (shape, "final_loss", 7), (shape["segments"][0], "weight", 0),
+            (shape["segments"][0], "observed_mm", -1), (quality["shoulders"], "midpoint_error_mm", -1),
+            (quality["angular_residuals"][0], "error_before_deg", 181),
+            (quality["angular_residuals"][0], "kind", "position"),
+            (opt, "active_pose_indices", [0, 1, 3]), (opt, "initial_poses", [0] * 45),
+            (opt, "frozen_reasons", {}), (opt, "pose_names", ["x"] * 46),
+            (opt, "stages", []), (opt["stages"][0], "iterations", -1),
+        ):
+            with self.subTest(field=field):
+                original, record[field] = record[field], value
+                (self.output / "result.json").write_text(json.dumps(data))
+                with self.assertRaises(SkeletonFitError):
+                    read_skeleton_result(self.output)
+                record[field] = original
+
+    def test_mapping_versions_keep_distinct_shape_bounds(self):
+        write_skeleton_result(self.output, sample_fit(), self.provenance)
+        path = self.output / "result.json"
+        data = json.loads(path.read_text())
+        data["shape"].update(source="estimated", reason=None, segments=[
+            {"name": "spine_to_head", "observed_mm": 600, "template_mm": 620, "estimated_mm": 605, "weight": 1},
+        ])
+        for version, beta, valid in (("v2", -2, True), ("v2", 2.1, False), ("v3", 3, True), ("v3", -3.01, False)):
+            with self.subTest(mapping=version, beta=beta):
+                data["mapping"]["version"] = "k4abt32-skel24." + version
+                data["parameters"]["betas"][0] = beta
+                path.write_text(json.dumps(data))
+                if valid:
+                    self.assertEqual(read_skeleton_result(self.output), data)
+                else:
+                    with self.assertRaises(SkeletonFitError):
+                        read_skeleton_result(self.output)
 
     def test_existing_result_is_untouched(self):
         write_skeleton_result(self.output, sample_fit(), self.provenance)
