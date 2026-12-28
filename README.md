@@ -126,16 +126,33 @@ CORS allows `http://localhost:3000` and `http://127.0.0.1:3000` by default. Use 
 
 ### Re-enter the container
 
-On the host, enter a stopped container:
+Choose one of the following options on the host.
+
+**Start a stopped container and attach to its shell**
 
 ```bash
 sudo docker start -ai pdse-dev
 ```
 
-Or open another shell in a running container:
+**Open another shell in a running container**
 
 ```bash
 sudo docker exec -it -w /workspace/3D-PDSE pdse-dev bash
+```
+
+**Restart the container and open a new shell**
+
+Restarting stops the API service and interrupts any active jobs.
+
+```bash
+sudo docker restart pdse-dev
+sudo docker exec -it -w /workspace/3D-PDSE pdse-dev bash
+```
+
+After starting or restarting the container, run the API service inside the container and keep the terminal open.
+
+```bash
+pdse serve --host 0.0.0.0 --port 8000
 ```
 
 Use `docker run` only to create the container. Rebuilding an image does not update an existing container.
