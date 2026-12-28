@@ -5,7 +5,10 @@ import json
 import unittest
 from unittest.mock import patch
 
+from pdse.analysis.posture import analyze_posture
 from pdse.runtime.jobs import JobManager
+from pdse.utils.storage.skeleton import read_skeleton_result
+from test_back_analysis import FLOOR
 from test_skeleton_jobs import Worker, make_inputs, write_run
 
 
@@ -73,6 +76,7 @@ class SkeletonAPITests(unittest.TestCase):
         self.assertEqual(result["skeleton_id"], expected)
         item, = self.client.get("/api/v1/skeletons").json()["items"]
         self.assertEqual(item["id"], expected)
+        self.assertEqual((item["source_file"], item["input_type"]), ("photo", "rgbd_photo"))
         self.assertNotIn("name", item)
         mesh = self.client.get("/api/v1/skeletons/file", params={"id": item["id"], "artifact": "skeleton.obj"})
         self.assertEqual(mesh.content, (self.root / expected / "skeleton.obj").read_bytes())
@@ -117,6 +121,68 @@ class SkeletonAPITests(unittest.TestCase):
                 response = client.get("/api/v1/skeletons/file", params={"id": run.name, "artifact": name})
                 self.assertEqual(response.content, (run / name).read_bytes())
                 self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_posture_reads_one_complete_fit_and_returns_an_uncached_report(self):
+        source = json.loads(self.source.read_bytes())
+        source.update(input_type="rgbd_recording", source_file="/videos/walk.mkv", floor_calibration=FLOOR)
+        self.source.write_text(json.dumps(source))
+        run = self.base / "other" / "skeletons" / "standing frame"
+        write_run(self.source, run, frame_id=91)
+        self.source.unlink()
+        item, = self.client.get("/api/v1/skeletons", params={"directory": "other"}).json()["items"]
+        self.assertEqual((item["source_file"], item["input_type"]), ("/videos/walk.mkv", "rgbd_recording"))
+        params = {"directory": "other", "skeleton_id": item["id"]}
+        original = {p.name: p.read_bytes() for p in run.iterdir()}
+        expected = analyze_posture(json.loads(original["result.json"]))
+        with patch("pdse.utils.storage.skeleton.read_skeleton_result", wraps=read_skeleton_result) as read:
+            response = self.client.get("/api/v1/analyses/posture", params=params)
+            read.assert_called_once_with(run)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json(), {**expected, "skeleton_id": run.name})
+        self.assertEqual(response.json()["metrics"]["hips"]["values"]["left_minus_right_mm"], -20)
+        self.assertEqual({p.name: p.read_bytes() for p in run.iterdir()}, original)
+        self.assertEqual(self.client.get("/api/v1/analyses", params={"directory": "other"}).json()["items"], [])
+        self.assertFalse(self.manager.jobs)
+
+    def test_posture_supports_legacy_fits_without_a_floor(self):
+        run = self.root / "legacy"
+        write_run(self.source, run)
+        path = run / "result.json"
+        data = json.loads(path.read_bytes())
+        data["schema_version"] = "pdse.skeleton.v1"
+        data["mapping"]["version"] = "k4abt32-skel24.v1"
+        del data["shape"], data["quality"]["shoulders"], data["quality"]["angular_residuals"]
+        data["optimization"] = {"termination_reason": "iteration_limit", "warnings": []}
+        path.write_text(json.dumps(data))
+        response = self.client.get("/api/v1/analyses/posture", params={"skeleton_id": run.name})
+        self.assertEqual(response.status_code, 200, response.text)
+        report = response.json()
+        self.assertEqual(report["skeleton_schema"], "pdse.skeleton.v1")
+        self.assertEqual(report["schema_version"], "pdse.posture.v1")
+        self.assertEqual(report["metrics"]["trunk"]["reason"], "missing_floor_calibration")
+
+    def test_posture_rejects_unsafe_ids_and_incomplete_or_invalid_fits(self):
+        url = "/api/v1/analyses/posture"
+        run = self.root / "complete"
+        write_run(self.source, run)
+        (self.root / "linked").symlink_to(run)
+        write_run(self.source, self.root / ".hidden")
+        self.assertEqual(self.client.get(url).status_code, 422)
+        for name in ("", ".hidden", "linked", "../complete", str(run), "complete/result.json"):
+            with self.subTest(name=name):
+                self.assertEqual(self.client.get(url, params={"skeleton_id": name}).status_code, 400)
+        params = {"skeleton_id": run.name}
+        manifest = run / "result.json"
+        original = manifest.read_bytes()
+        manifest.write_text(json.dumps({**json.loads(original), "status": "failed"}))
+        self.assertEqual(self.client.get(url, params=params).status_code, 400)
+        manifest.write_bytes(original)
+        mesh = run / "skin.obj"
+        mesh.unlink()
+        self.assertEqual(self.client.get(url, params=params).status_code, 404)
+        mesh.symlink_to(run / "skeleton.obj")
+        self.assertEqual(self.client.get(url, params=params).status_code, 400)
 
     def test_hidden_partial_symlink_and_malicious_artifacts_are_inaccessible(self):
         run = self.root / "published"

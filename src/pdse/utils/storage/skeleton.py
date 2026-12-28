@@ -280,12 +280,18 @@ def _valid_id(name):
     return _text(name) and not name.startswith(".") and not any(char in name for char in ("/", "\\", "\x00"))
 
 
+def read_skeleton_by_id(root: Path, run_id: str) -> dict:
+    """Read a complete, published fit from the selected skeletons folder."""
+    if not _valid_id(run_id) or root.is_symlink():
+        raise ValueError("Invalid skeleton ID")
+    return read_skeleton_result(root / run_id)
+
+
 def skeleton_artifact(root: Path, run_id: str, artifact: str) -> Path:
-    if not _valid_id(run_id) or artifact not in ARTIFACTS or root.is_symlink():
+    if artifact not in ARTIFACTS:
         raise ValueError("Invalid skeleton ID or artifact")
-    run = root / run_id
-    read_skeleton_result(run)
-    return run / artifact
+    read_skeleton_by_id(root, run_id)
+    return root / run_id / artifact
 
 
 def list_skeletons(root: Path, *, keypoints_sha256=None, frame_id=None, body_id=None) -> list:
@@ -306,7 +312,8 @@ def list_skeletons(root: Path, *, keypoints_sha256=None, frame_id=None, body_id=
             continue
         items.append({
             "id": run.name, "modified": modified,
-            **{k: source[k] for k in ("keypoints_file", "keypoints_sha256", "frame_id", "timestamp_usec", "body_id")},
+            **{k: source[k] for k in ("source_file", "input_type", "keypoints_file", "keypoints_sha256",
+                                      "frame_id", "timestamp_usec", "body_id")},
             "gender": data["model"]["gender"], "version": data["model"]["version"],
             "constraint_count": data["quality"]["constraint_count"],
             "weighted_rmse_mm": data["quality"]["after"]["weighted_rmse_mm"],

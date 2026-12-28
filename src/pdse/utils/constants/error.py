@@ -1,0 +1,12 @@
+"""Stable error and unavailability codes for posture analysis."""
+
+INVALID_SKELETON = "invalid_skeleton"
+MISSING_FLOOR = "missing_floor_calibration"
+INVALID_FLOOR = "invalid_floor_calibration"
+MISSING_JOINT = "missing_joint"
+INVALID_JOINT = "invalid_joint"
+UNCONSTRAINED_JOINT = "unconstrained_joint"
+DEGENERATE_GEOMETRY = "degenerate_geometry"
+MISSING_HEAD_ALIGNMENT = "missing_head_alignment"
+DUPLICATE_STRATEGY = "duplicate_posture_strategy"
+EMPTY_STRATEGIES = "empty_posture_strategies"

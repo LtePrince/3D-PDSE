@@ -10,8 +10,9 @@ An independent RGBD analysis core, CLI, and FastAPI service for [3D-VisualPanel]
 - Single-photo back-surface analysis: calibrated point clouds, surface contours, and an estimated spinal surface line.
 - Resource upload/download/deletion, serialized jobs, cancellation, and SSE progress.
 - Single-frame [SKEL fitting](#single-frame-skel-fitting) from saved K4ABT keypoints in the CLI and VisualPanel, with automatic shape estimation, pose fitting, diagnostics and both skeleton and skin meshes.
+- [Standing posture measurements](#standing-posture-measurements) from one fitted skeleton in Python or over HTTP.
 
-Camera acquisition and K4ABT inference have been verified with a physical Femto Bolt in the SDK container. Pure RGB inference, real-time human pose analysis, video surface fusion, and general posture/motion metrics remain planned. See the [functional design](docs/design/features.md) for scope and limitations.
+Camera acquisition and K4ABT inference have been verified with a physical Femto Bolt in the SDK container. Pure RGB inference, real-time human pose analysis, video surface fusion, posture classification and motion metrics remain planned. See the [functional design](docs/design/features.md) for scope and limitations.
 
 ## Requirements
 
@@ -217,6 +218,35 @@ Each new output directory contains `result.json` (`pdse.skeleton.v2`), `skeleton
 
 Check `shape.source`, the stage termination reasons and warnings even when a run completes. Position errors compare the same targets before and after pose optimization. Angular errors are reported separately in degrees. The warning `initial_joint_positions_retained` means the optimizer would have increased the weighted position RMSE. PDSE kept the initial constrained joint centers and may have retained improved head, wrist or foot rotations. A single frame can support several plausible shapes and poses. Small residuals measure agreement with the SDK and cannot establish anatomical accuracy.
 
+#### Standing posture measurements
+
+Choose a complete saved fit of a standing subject. The analysis uses the embedded floor calibration and leaves the fit unchanged. It requires neither the original capture nor the model weights.
+
+With the service running, use `GET /api/v1/skeletons?directory=outputs` to find the fit by `source_file`, `input_type`, frame and body. Pass its `id` as `skeleton_id` in the same directory. The service returns the report with a top-level `skeleton_id` without starting a job or saving a new file.
+
+```bash
+curl --get 'http://localhost:8000/api/v1/analyses/posture' \
+  --data-urlencode 'skeleton_id=photo-91-body-1' --data-urlencode 'directory=outputs'
+```
+
+To compute the same measurements locally, run this standard-library Python example from the repository root.
+
+```bash
+PYTHONPATH=src python3 -B - <<'PY'
+import json
+from pathlib import Path
+from pdse.analysis.posture import analyze_posture
+from pdse.utils.storage.skeleton import read_skeleton_result
+
+fit = read_skeleton_result(Path("outputs/skeletons/photo-91-body-1"))
+print(json.dumps(analyze_posture(fit), indent=2, allow_nan=False))
+PY
+```
+
+The `pdse.posture.v1` report contains four groups under `metrics`. For shoulders and hips, positive values mean the subject's left joint centre is higher. Trunk lean is positive to the subject's left or forward. Head offset is positive forward from the shoulder midpoint. Field names include units in millimetres or degrees.
+
+Check each group's `status`, `reason` and the report's `fit_warnings`. Missing evidence produces `values: null`. A fit without an accepted floor reference cannot support these measurements. Head offset also requires a landmark-corrected head constraint. See [measurement definitions and limitations](docs/design/features.md#34-posture-and-bending-analysis).
+
 #### Fitting and reviewing results in VisualPanel
 
 Start the [service](#6-start-the-service) in the GPU container. In **Skeleton display**, open a photo or pause a recording at the desired frame. Under **SKEL FIT**, confirm **Body**, **Version** and **Gender**, then select **Fit skeleton**. Wait for any other active job to finish before starting a fit. Cancelled and failed tasks publish no result.
@@ -234,8 +264,9 @@ After fitting or opening a saved result, select **FIT QUALITY** in the left side
 | `POST /jobs/skeleton` | Send `path`, `keypoints_sha256` (unquoted digest), integer `frame_id` and `body_id`, `gender` and `version`. The service chooses the model and output directories. |
 | `GET /jobs/events`, `GET /jobs/{id}`, `POST /jobs/{id}/stop` | Follow progress, inspect completion or cancel. A completed job supplies `skeleton_id`. |
 | `GET /resources/rgb/preview` | Returns the original JPEG when the photo or MKV `path`, `frame_id`, `timestamp_usec` and `camera_calibration_id` match. |
-| `GET /skeletons` | Lists saved fits with optional `keypoints_sha256`, `frame_id`, `body_id` filters. Each `id` is the result directory name. |
+| `GET /skeletons` | Lists saved fits with optional `keypoints_sha256`, `frame_id`, `body_id` filters. Each item includes the directory name as `id`, the original `source_file` and its `input_type`. |
 | `GET /skeletons/file?id=…&artifact=…` | Reads `result.json` (default), `skeleton.obj` or `skin.obj` from one complete run. |
+| `GET /analyses/posture?skeleton_id=…&directory=outputs` | Returns an uncached `pdse.posture.v1` report for one complete v1 or v2 fit. |
 
 For a fingerprint request and fit submission, use the absolute resource path returned by the service or a path relative to the selected resource directory, such as `json/photo-keypoints.json`. The service checks the selected file at submission and before publishing. If it changes, use **Refresh** in **Skeleton display**, check the frame and person, then retry.
 
@@ -308,7 +339,7 @@ For local tests without a GPU or model dependencies, use a separate host environ
 ```bash
 python3 -m venv --without-pip .venv
 PYTHONPATH=src:third_party/SKEL .venv/bin/python -B -m unittest discover -s tests -p 'test_skel*.py' -v
-PYTHONPATH=src:tests .venv/bin/python -B -m unittest -v test_keypoints test_offline test_back_analysis.GeometryTests
+PYTHONPATH=src:tests .venv/bin/python -B -m unittest -v test_keypoints test_offline test_back_analysis.GeometryTests test_posture
 ```
 
 Tests that need numerical dependencies skip when those packages are absent. The SKEL integration tests are opt-in. To enable synthetic pose recovery, numerical failure handling and a real photo fit, run inside the GPU container with local weights in the directory above. Set `INPUT` and the IDs as in the fitting example. These tests write temporary results.

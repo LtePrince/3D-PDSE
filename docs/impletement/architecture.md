@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers RGBD acquisition, offline keypoints and masks, IMU-assisted floor calibration, single-photo back-surface analysis, single-frame SKEL fitting, and the optional FastAPI service.
+This document covers RGBD acquisition, offline keypoints and masks, IMU-assisted floor calibration, single-photo back-surface analysis, single-frame SKEL fitting and posture measurements, and the optional FastAPI service.
 
 ## Current Source Layout
 
@@ -33,6 +33,8 @@ src/pdse/
 ├── inference/skeleton/
 │   └── skel.py                    # SKEL loading, rest joints and batched forward passes
 ├── analysis/
+│   ├── posture.py                 # SKEL evidence checks and posture report
+│   ├── posture_metrics.py         # Standing posture strategies and body axes
 │   ├── back_surface.py            # Visible torso/back candidate extraction
 │   ├── back_contours.py           # Height/depth sections and profiles
 │   └── spinal_surface.py          # Surface-evidence candidates and estimated path
@@ -50,6 +52,9 @@ src/pdse/
 │   ├── skeleton.py                # Fit worker, result summary and error reporting
 │   └── analysis.py                # Offline photo-analysis worker
 ├── utils/
+│   ├── constants/
+│   │   ├── analysis_configs.py    # Joint names and geometric tolerances
+│   │   └── error.py               # Posture error and unavailability codes
 │   ├── adapters/k4a/
 │   │   ├── _native.py             # Native reads, capture advance and owned copies
 │   │   ├── sensor.py              # Camera/recording/IMU/point SDK calls
@@ -100,7 +105,7 @@ These are design locations, not existing modules or a requirement to create plac
 | Inputs | `inputs/factory.py`, conventional RGB image/video readers, additional camera drivers and shared camera bases as needed |
 | Keypoint inference | Explicit `inference/keypoints/rgb/<model_name>.py` implementations and shared bases when multiple callers/models require them |
 | Skeletal estimation | Additional validated landmarks and joint estimation of a shared shape over multiple frames |
-| General analysis | `analysis/angles.py`, `posture.py`, `curvature.py`, `motion.py`, and `statistics.py` for declared pose/motion metrics |
+| General analysis | `analysis/angles.py`, `curvature.py`, `motion.py`, and `statistics.py` for declared pose/motion metrics |
 | Shared orchestration | `pipeline/analyzer.py`, `pipeline/config.py`, and explicit RGB/RGBD workflows when shared composition is needed |
 | Real-time runtime | `runtime/realtime.py` and session lifecycle modules for bounded acquisition/inference scheduling |
 | Supporting functions | Additional geometry utilities, temporal filtering, association and completion under `utils/processing`, and generated previews/annotations under `utils/rendering` as introduced |
@@ -140,7 +145,11 @@ Skeleton definitions preserve native joint names, topology, left/right semantics
 
 ### Analysis
 
-`analysis` interprets depth points, person masks, reliable keypoints, floor references, and derived surface geometry. Current modules select the visible back candidate, extract contours/profiles, and estimate a surface-evidence path. SDK depth projection is invoked by `pipeline` through an adapter; analysis modules do not acquire frames or invoke SDKs. General posture classifications, skeletal measurements, angles, and motion metrics remain planned. Each derived result declares inputs, coordinates, units, quality, provenance, and rejection/unavailability reasons.
+`analysis` interprets fitted joints, depth points, person masks, reliable keypoints, floor references and derived surface geometry. The back-surface modules select the visible back candidate, extract contours and estimate a surface-evidence path. The pipeline owns depth projection and SDK access.
+
+`analysis/posture.py` accepts the validated manifest returned by `read_skeleton_result` or `write_skeleton_result`. It checks each position constraint against its original observation, indexes fitted centres by name and uses the embedded floor normal. The in-memory `pdse.posture.v1` report retains the frame, body, input digest, model version, calibration ID, upward direction and fit warnings. The skeleton artifacts and CLI stay unchanged.
+
+`analyze_posture(result, strategies=...)` accepts a nonempty iterable of `PostureStrategy` implementations. Each supplies a unique `key`, required `joints` and `measure(frame)` returning numeric values with unit suffixes. The default strategies reuse `BilateralLine` for two joint pairs, then measure trunk lean and head offset. Each receives a read-only `PostureFrame`. A strategy raises `MetricUnavailable` with a reason code when its geometry is insufficient. Other groups can still succeed. See [the measurement definitions](../design/features.md#34-posture-and-bending-analysis).
 
 Estimated skeletal structures and research measurements retain their definitions and sources. Spinal reference-line estimates are not treated as measured vertebral anatomy or automatically interpreted as clinical diagnoses.
 
@@ -172,6 +181,7 @@ Tracking, filtering, and historical state belong to an analysis instance or sess
 
 | Subpackage | Responsibility |
 | --- | --- |
+| `constants` | Posture joint pairs, numerical tolerances and machine-readable reason codes |
 | `geometry` | Reusable spatial mathematics, projection, and coordinate transformations |
 | `processing` | Joint mapping, quality filtering and constraint validation |
 | `adapters` | External SDK calls, native data conversion, handle ownership, and resource release |
@@ -218,7 +228,7 @@ The API manages external calls and delegates task and session execution to `runt
 
 The CLI and FastAPI both support RGBD photo and MKV inference with masks. Both can fit SKEL to one saved observation. FastAPI also exposes camera recording, interval photography, live and saved RGB previews, IMU-assisted floor calibration and four-stage single-photo surface analysis. The service manages resources and reports serialized task updates through SSE.
 
-RGB-only inference, real-time human analysis, video surface fusion, multi-frame shape and pose fitting and general posture/motion metrics remain planned.
+Single-frame posture measurements are available through Python and FastAPI. RGB-only inference, real-time analysis, video surface fusion, multi-frame fitting and motion metrics remain planned.
 
 ## Implemented VisualPanel boundary
 
@@ -230,7 +240,9 @@ The optional `api/app.py` and `api/schemas.py` expose file listing/inspection/re
 
 `utils/storage/skeleton.py` writes `skeleton.obj` and `skin.obj` to a new directory and atomically publishes `result.json` last. The CLI uses its requested output directory. Service workers stage under `.jobs`. Before publication, `runtime/jobs.py` validates the group, matches the source path, digest, frame, timestamp, body and template to the request, and rechecks the source digest. Under the job lock it checks cancellation and destination availability, then renames the group to `skeletons/<capture>-skeleton-<short-id>`. The name uses the sanitized original capture basename without `.mkv` and the first eight characters of the job ID. The job reports the directory name as `skeleton_id` and cleans staging before the completion event.
 
-`GET /api/v1/skeletons` lists complete CLI and service runs under `skeletons` newest first, optionally filtered by `keypoints_sha256`, `frame_id` and `body_id`. Both discovery and `GET /api/v1/skeletons/file` validate the manifest (up to 2 MiB) and require all three artifacts to be nonempty regular files. The list skips incomplete, invalid or inaccessible entries. The manifest requires a positive constraint count matching the active position mapping and residual counts. The minimum of eight applies when preparing a fit. The file endpoint accepts a directory `id` and only `result.json` (default), `skeleton.obj` or `skin.obj`. Generic resource operations exclude staging and published skeleton files. The [usage guide](../../README.md#single-frame-skel-fitting) describes the client contract.
+`GET /api/v1/skeletons` lists complete CLI and service runs under `skeletons` newest first, optionally filtered by `keypoints_sha256`, `frame_id` and `body_id`. Each item includes `source_file` and `input_type` from the recorded input so a client can match the original photo or recording. Both discovery and `GET /api/v1/skeletons/file` validate the manifest (up to 2 MiB) and require all three artifacts to be nonempty regular files. The list skips incomplete, invalid or inaccessible entries. The manifest requires a positive constraint count matching the active position mapping and residual counts. The minimum of eight applies when preparing a fit. The file endpoint accepts a directory `id` and only `result.json` (default), `skeleton.obj` or `skin.obj`. Generic resource operations exclude staging and published skeleton files. The [usage guide](../../README.md#single-frame-skel-fitting) describes the client contract.
+
+`GET /api/v1/analyses/posture?skeleton_id=…&directory=outputs` uses `read_skeleton_by_id` to apply the same ID and complete-group checks as the skeleton file endpoint. It passes the validated v1 or v2 manifest directly to `analyze_posture` and returns the report with a top-level `skeleton_id` and `Cache-Control: no-store`. The request creates no analysis job or report file.
 
 The CLI arguments and HTTP submission fields are unchanged. Neither interface requests height or weight. New writes use `pdse.skeleton.v2`. In v2, `parameters.betas_fixed` means the pose optimizer holds the ten coefficients fixed. `shape.source` distinguishes an estimate with segment diagnostics from a template fallback with a reason. The reader also validates v1 runs, which require ten fixed zero coefficients. VisualPanel's **FIT QUALITY** button opens the diagnostics dialog for either version. The backend supplies all fit metrics, including the v2 shoulder and angular errors, shape estimate, stage losses and pose parameter states.
 

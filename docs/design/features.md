@@ -14,10 +14,11 @@ The analysis modules run independently of the frontend. Python and the CLI suppo
 - Floor reference: live IMU/depth inspection and stationary-window plane estimation, with immutable accepted calibration files and explicit rejection reasons.
 - Surface analysis: a separate single-photo workflow with Masks, Calibrated back point cloud, Surface contours, and Estimated spinal surface line stages. It reuses existing inference outputs and a frozen accepted floor reference.
 - Fit one person in a photo or recording frame from saved K4ABT observations. Save the fitted joints, skeleton and skin meshes, and fit diagnostics separately from the source.
+- Measure shoulder and hip height differences and tilt, trunk lean and head offset from a single standing pose in Python.
 - Run `offline`, `skeleton` or `serve` from the CLI. The service serializes jobs and provides progress over SSE, cancellation and versioned results.
 - Boundaries: PDSE owns algorithms, SDKs, resource I/O, and actual deletion. VisualPanel owns interactive views, playback, browser preferences, hiding, and external path references.
 
-Planned work includes pure RGB inference, real-time pose analysis, continuous RGB playback with 2D overlays, video surface fusion, multi-frame fitting, posture classification, asymmetry and motion metrics. Annotation refers to automatic visualization. Manual editing and dataset management are outside the current scope.
+Planned work includes pure RGB inference, real-time pose analysis, continuous RGB playback with 2D overlays, video surface fusion, multi-frame fitting, posture classification and motion metrics. Annotation refers to automatic visualization. Manual editing and dataset management are outside the current scope.
 
 ## 2. Inputs and Use Cases
 
@@ -85,13 +86,24 @@ Select one person in one `detected` or `partial` frame of a `pdse.keypoints.v1` 
 - The result contains 24 model joints and their orientations, the joint tree, and skeleton and skin meshes. The fit preserves the original observations and any floor reference. Joint positions and mesh vertices stay in depth-camera millimeters.
 - After loading a fit in VisualPanel, select **FIT QUALITY** to open the diagnostics dialog. Compare position errors in millimeters and angular errors in degrees, then inspect shoulder width and midpoint errors, shape coefficients, segment lengths, optimization stages and frozen parameters. A reliable pelvis position is reported separately. Check warnings and stop reasons even for a completed run.
 
-The errors measure agreement with SDK observations. One frame cannot uniquely determine body shape, bone geometry or all joint rotations. Section 3.7 describes a separate estimate of a line on the visible back surface. Multi-frame shape calibration, pelvic and trunk axis measurements and vertebral or deformity estimates remain future work.
+The errors measure agreement with SDK observations. One frame cannot uniquely determine body shape, bone geometry or all joint rotations. Section 3.7 describes a separate estimate of a line on the visible back surface. Multi-frame shape calibration and vertebral or deformity estimates remain future work.
 
 ### 3.4 Posture and Bending Analysis
 
-Planned general posture and motion metrics. Current surface contours, geometric evidence scores, and calibration quality are described separately in Sections 3.5–3.7; they do not establish clinical validity.
+Select a standing frame from a completed v1 or v2 SKEL fit and request a report [in Python or over HTTP](../../README.md#standing-posture-measurements). The embedded accepted floor normal defines up. The horizontal projection from the right hip to the left hip defines the subject's left axis. Left crossed with up gives forward. These directions follow the subject when they turn.
 
-- Support metrics such as shoulder and pelvic asymmetry, trunk inclination, forward head posture, joint angles, and range of motion.
+| Group | Fitted landmarks and calculation | Positive sign |
+| --- | --- | --- |
+| `shoulders` | Left and right `humerus` centres. Subtract right height from left height (mm) and compute atan2 of the difference and horizontal span (degrees). | Left shoulder higher |
+| `hips` | Left and right `femur` centres, using the same height and angle definitions. | Left hip higher |
+| `trunk` | Project the hip-to-shoulder midpoint vector onto the subject's frontal and sagittal planes. Measure both angles from vertical (degrees). | Lean left and forward |
+| `head` | Project the shoulder-midpoint-to-`head` vector onto the forward axis (mm). Require a valid head constraint and recorded facial landmark correction. | Head ahead of shoulders |
+
+The `pdse.posture.v1` report retains frame, body, calibration and fit warnings. Missing calibration, insufficient joint support or degenerate geometry yields `unavailable`, null values and a reason for each affected group. These measures describe SKEL joint centres. Acromion and ASIS measurements and the tragus-to-C7 angle require separate landmarks and validation. The analysis provides no diagnosis or risk score.
+
+Further work includes the following goals.
+
+- Extend the measurements to surface landmark definitions of shoulder and pelvic asymmetry, forward head posture, joint angles and range of motion.
 - For inputs with suitable structural estimates and data quality, support research metrics such as lateral deviations, bending angles, and curvature of trunk or spinal reference lines.
 - Each metric specifies its reference plane, measured object, definition, units, applicable postures, and required keypoints. When requirements are not met, report that the metric cannot be computed and explain why.
 - Support single-frame measurements and time-series statistics such as angle changes, maximum range of motion, and the proportion of valid data.
@@ -155,6 +167,8 @@ The following lifecycle requirements apply to supported workflows; RGB analysis,
 - Retain optional result previews or image overlays for algorithm debugging and manual inspection.
 
 ### 4.3 FastAPI Service
+
+Use `source_file` and `input_type` in `GET /api/v1/skeletons` to match a fit to a photo or recording. Pass the selected `id` to `GET /api/v1/analyses/posture?skeleton_id=…&directory=outputs` in the same resource directory. This read-only request returns the report with `skeleton_id` and creates no job or saved analysis.
 
 FastAPI supports resources, acquisition, offline inference, floor calibration, photo surface analysis, SKEL fitting, job cancellation and SSE updates. The calibration stream is separate. Capabilities report installed templates by file availability. The worker checks CUDA when fitting. The service does not enumerate connected cameras or provide real-time pose sessions.
 

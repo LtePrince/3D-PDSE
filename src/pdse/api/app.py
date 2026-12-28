@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+from pdse.analysis.posture import analyze_posture
 from pdse.api.schemas import AnalysisRequest, FileAction, InferenceRequest, RecordingRequest, PhotoRequest, SkeletonRequest
 from pdse.inputs.preview import read_rgb_preview
 from pdse.runtime.jobs import JobManager
@@ -28,7 +29,7 @@ from pdse.utils.storage.mask_resources import MAX_MASK_BYTES, import_mask_archiv
 from pdse.utils.storage.photos import MAX_PHOTO_BYTES, import_photo_archive, photo_archive, read_photo
 from pdse.utils.storage.analyses import artifact_path, read_manifest
 from pdse.utils.storage.skel_models import available_templates
-from pdse.utils.storage.skeleton import list_skeletons, skeleton_artifact
+from pdse.utils.storage.skeleton import list_skeletons, read_skeleton_by_id, skeleton_artifact
 
 
 def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, max_upload_bytes=8 * 1024 ** 3):
@@ -78,7 +79,8 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
 
     @app.exception_handler(RequestValidationError)
     async def request_error(request, error):
-        if request.url.path in ("/api/v1/jobs/skeleton", "/api/v1/skeletons", "/api/v1/skeletons/file"):
+        if request.url.path in ("/api/v1/jobs/skeleton", "/api/v1/skeletons", "/api/v1/skeletons/file",
+                                "/api/v1/analyses/posture"):
             first = error.errors()[0]
             message = "{}: {}".format(".".join(map(str, first["loc"])), first["msg"])
             return JSONResponse({"detail": message, "code": "invalid_request"}, status_code=422)
@@ -150,6 +152,12 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         store = library(directory)
         source = artifact_path(analysis_directory(store, path), artifact)
         return FileResponse(source, media_type="application/json", filename=source.name,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/analyses/posture")
+    def posture(skeleton_id: str, directory: str = "outputs"):
+        fit = read_skeleton_by_id(library(directory).folder("skeletons"), skeleton_id)
+        return JSONResponse({**analyze_posture(fit), "skeleton_id": skeleton_id},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/jobs/analysis", status_code=202)
