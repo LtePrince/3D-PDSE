@@ -93,6 +93,23 @@ class RigCaptureRequest(RigCameraSettings, RigSequenceRequest):
     """Capture raw board pairs independently of any previous extrinsics."""
 
 
+class RigMediaRequest(RigCameraSettings):
+    """Pin both devices selected by the operator, even after USB re-enumeration."""
+
+    master_serial: str
+    subordinate_serial: str
+    name: str = Field(default="femto-bolt", min_length=1, max_length=100, pattern=r"\S")
+
+
+class RigRecordingRequest(RigMediaRequest):
+    duration: int = Field(default=20, ge=1, le=3600)
+
+
+class RigPhotoRequest(RigMediaRequest):
+    count: int = Field(default=1, ge=1, le=1000)
+    delay: int = Field(default=0, ge=0, le=300)
+
+
 class RigCalibrationRequest(BaseModel, extra="forbid", strict=True):
     capture_id: str = Field(pattern="^[0-9a-f]{32}$")
     square_mm: float = Field(default=35.0, ge=5, le=200)

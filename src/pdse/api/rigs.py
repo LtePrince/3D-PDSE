@@ -7,9 +7,9 @@ from typing import Literal
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from pdse.api.schemas import (RigCalibrationRequest, RigCaptureRequest, RigOverlapRequest,
-                              RigPreviewRequest, RigSequenceRequest)
-from pdse.utils.storage.rigs import CAPTURES, CALIBRATIONS, RigRepository
+from pdse.api.schemas import (RigCalibrationRequest, RigCaptureRequest, RigOverlapRequest, RigPhotoRequest,
+                              RigPreviewRequest, RigRecordingRequest, RigSequenceRequest)
+from pdse.utils.storage.rigs import CALIBRATIONS, CAPTURES, PHOTOS
 
 
 BOARD_FILENAME = "charuco-7x5-35mm.pdf"
@@ -30,7 +30,7 @@ def rig_routes(library, jobs):
     headers = {"Cache-Control": "no-store"}
 
     def repository(directory):
-        return RigRepository(library(directory).folder("rigs"))
+        return library(directory).rigs
 
     @router.get("/rigs/devices")
     def devices():
@@ -45,12 +45,19 @@ def rig_routes(library, jobs):
     def board():
         return FileResponse(_board_path(), media_type="application/pdf", filename=BOARD_FILENAME)
 
-    @router.get("/rigs/captures/{key}/pairs/{index}/preview")
-    def preview(key: str, index: int, camera: Literal["a", "b"], directory: str = "outputs"):
+    def pair_preview(collection, key, index, camera, directory):
         repo = repository(directory)
-        pair = repo.pair(repo.read(CAPTURES, key), index)
+        pair = repo.pair(repo.read(collection, key), index)
         frame, _ = pair[0 if camera == "a" else 1]
         return Response(frame.color.data, media_type="image/jpeg", headers=headers)
+
+    @router.get("/rigs/captures/{key}/pairs/{index}/preview")
+    def preview(key: str, index: int, camera: Literal["a", "b"], directory: str = "outputs"):
+        return pair_preview(CAPTURES, key, index, camera, directory)
+
+    @router.get("/rigs/photos/{key}/pairs/{index}/preview")
+    def photo_preview(key: str, index: int, camera: Literal["a", "b"], directory: str = "outputs"):
+        return pair_preview(PHOTOS, key, index, camera, directory)
 
     @router.get("/rigs/calibrations/{key}")
     def extrinsics(key: str, directory: str = "outputs"):
@@ -80,6 +87,14 @@ def rig_routes(library, jobs):
     @router.post("/jobs/rig-capture", status_code=202)
     def capture(request: RigCaptureRequest, directory: str = "outputs"):
         return jobs.create(library(directory), "rig_capture", **request.model_dump(exclude_none=True))
+
+    @router.post("/jobs/rig-recording", status_code=202)
+    def record(request: RigRecordingRequest, directory: str = "outputs"):
+        return jobs.create(library(directory), "rig_recording", **request.model_dump())
+
+    @router.post("/jobs/rig-photo", status_code=202)
+    def photograph(request: RigPhotoRequest, directory: str = "outputs"):
+        return jobs.create(library(directory), "rig_photo", **request.model_dump())
 
     @router.post("/jobs/rig-calibration", status_code=202)
     def calibrate(request: RigCalibrationRequest, directory: str = "outputs"):

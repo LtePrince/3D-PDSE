@@ -16,7 +16,7 @@ import uuid
 
 from pdse.inputs.recordings import RGBDRecording
 from pdse.runtime.camera_discovery import discover_cameras
-from pdse.runtime.rig_jobs import RIG_COMMANDS, RigJob
+from pdse.runtime.rig_jobs import RIG_CAMERA_COMMANDS, RIG_COMMANDS, RigJob
 from pdse.runtime.rig_preview import read_preview_snapshot
 from pdse.runtime.workers import SOURCE_ROOT, orbbec_command, worker_environment
 from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
@@ -32,7 +32,8 @@ from pdse.utils.storage.analyses import AnalysisRun, create_run, read_manifest
 from pdse.types.analysis import STAGES as ANALYSIS_STAGES
 
 
-CAMERA_JOBS = ("recording", "photo", "calibration", "rig_capture", "rig_preview")
+VIDEO_JOBS = ("recording", "rig_recording")
+CAMERA_JOBS = ("recording", "photo", "calibration", *RIG_CAMERA_COMMANDS)
 
 
 class JobManager:
@@ -130,6 +131,8 @@ class JobManager:
                 job.update(photo_count=rig.operation.total, source_id=options.get("capture_id"))
                 if kind == "rig_preview":
                     job["calibration_id"] = options.get("calibration_id")
+                elif kind in ("rig_recording", "rig_photo"):
+                    job.update(filename=options["name"], calibration_id=None)
             if kind == "skeleton":
                 job.update(**template, frame_id=observation.frame_id, body_id=observation.body_id,
                            timestamp_usec=observation.timestamp_usec, keypoints_sha256=options["keypoints_sha256"],
@@ -202,7 +205,7 @@ class JobManager:
     def preview(self, job_id, camera="a"):
         with self.lock:
             info = self.get(job_id)
-            dual = info["kind"] in ("rig_preview", "rig_capture")
+            dual = info["kind"] in RIG_CAMERA_COMMANDS
             if camera not in ("a", "b") or (camera == "b" and not dual):
                 raise ValueError("Invalid preview camera for this job")
             if info["kind"] == "photo" and info["status"] in ("completed", "cancelled", "failed"):
@@ -222,7 +225,7 @@ class JobManager:
     def rig_preview(self, job_id, *, include_rgb=False):
         with self.lock:
             info = self.get(job_id)
-            if info["kind"] not in ("rig_preview", "rig_capture") or info["status"] != "running":
+            if info["kind"] not in RIG_CAMERA_COMMANDS or info["status"] != "running":
                 raise FileNotFoundError("No live dual-camera preview for this job")
             path = self.jobs[job_id]["preview"].with_suffix(".live.json")
         # Keep large preview reads outside the job control lock.
@@ -451,7 +454,7 @@ class JobManager:
                     self._read_calibration(state)
                     self._read_analysis(state)
                     elapsed = time.monotonic() - started
-                    requested = state["event"].is_set() or (info["kind"] == "recording" and elapsed >= options["duration"])
+                    requested = state["event"].is_set() or (info["kind"] in VIDEO_JOBS and elapsed >= options["duration"])
                     if requested and stopping_at is None:
                         self._signal(process, signal.SIGINT)
                         stopping_at = time.monotonic()
@@ -573,7 +576,8 @@ class JobManager:
                 info["status"] = "cancelled"
         except Exception as error:
             with self.lock:
-                if ("rig" in state or info["kind"] == "skeleton") and state["event"].is_set():
+                cancelling = info["kind"] == "skeleton" or ("rig" in state and info["kind"] not in VIDEO_JOBS)
+                if cancelling and state["event"].is_set():
                     info["status"] = "cancelled"
                 else:
                     info.update(status="failed", error=str(error))
@@ -605,7 +609,10 @@ class JobManager:
                 state["command"].unlink(missing_ok=True)
                 state["command"].with_suffix(".json.tmp").unlink(missing_ok=True)
             if "rig" in state:
-                state["rig"].cleanup(state["preview"])
+                recovery = state["rig"].cleanup(state["preview"], failed=info["status"] == "failed")
+                if recovery:
+                    with self.lock:
+                        info["error"] += " Unverified recording retained at {}".format(recovery)
             if info["kind"] == "skeleton":
                 if state.get("skeleton_staging"):
                     shutil.rmtree(state["skeleton_staging"], ignore_errors=True)

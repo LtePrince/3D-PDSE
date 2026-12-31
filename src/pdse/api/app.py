@@ -29,6 +29,8 @@ from pdse.utils.storage.library import ResourceLibrary
 from pdse.utils.storage.mask_resources import MAX_MASK_BYTES, import_mask_archive, mask_archive
 from pdse.utils.storage.permissions import OUTPUT_FILE_MODE
 from pdse.utils.storage.photos import MAX_PHOTO_BYTES, import_photo_archive, photo_archive, read_photo
+from pdse.utils.storage.rig_resources import rig_archive
+from pdse.utils.storage.rigs import media_collection
 from pdse.utils.storage.analyses import artifact_path, read_manifest
 from pdse.utils.storage.skel_models import available_templates
 from pdse.utils.storage.skeleton import list_skeletons, read_skeleton_by_id, skeleton_artifact
@@ -223,7 +225,7 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     @app.get("/api/v1/resources/file")
     def file(path: str, directory: str = "outputs", fingerprint: str = ""):
         store = library(directory)
-        source = store.validate_path(store.root / path if fingerprint else path)
+        source = store.validate_path(store.root / path if fingerprint else path, allow_dual=not fingerprint)
         if fingerprint:
             if fingerprint != "sha256" or not source.is_file() or source.suffix.lower() != ".json":
                 raise ValueError("SHA256 fingerprints are supported only for keypoint JSON")
@@ -231,6 +233,10 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
             return Response(raw, media_type="application/json",
                             headers={"Cache-Control": "no-store", "ETag": '"' + hashlib.sha256(raw).hexdigest() + '"'})
         if source.is_dir():
+            if media_collection(source):
+                return StreamingResponse(rig_archive(source), media_type="application/zip",
+                                         headers={"Content-Disposition":
+                                                  'attachment; filename="dual-{}.zip"'.format(source.name)})
             if store.inspect(source)["kind"] == "masks":
                 archive = mask_archive(source)
                 def chunks():
@@ -255,7 +261,7 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     @app.delete("/api/v1/resources/file")
     def delete(action: FileAction, directory: str = "outputs"):
         store = library(directory)
-        source = store.validate_path(action.path)
+        source = store.validate_path(action.path, allow_dual=True)
         with jobs.lock:
             if jobs.busy(source):
                 raise RuntimeError("This file is in use by an active job")

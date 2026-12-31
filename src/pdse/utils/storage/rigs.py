@@ -1,4 +1,4 @@
-"""Repository for immutable synchronized sequences, extrinsics and overlap reports."""
+"""Repository for immutable synchronized media, board sequences, extrinsics and overlap reports."""
 
 import json
 import math
@@ -14,9 +14,13 @@ from pdse.utils.storage.rig_pairs import check_pair
 
 
 CAPTURES = "captures"
+PHOTOS = "photos"
+RECORDINGS = "recordings"
 CALIBRATIONS = "calibrations"
 OVERLAPS = "overlaps"
+MEDIA_FOLDERS = {RECORDINGS: "videos", PHOTOS: "photos"}
 _SCHEMAS = {CAPTURES: "pdse.rig-capture.v1", CALIBRATIONS: "pdse.rig-calibration.v1",
+            PHOTOS: "pdse.rig-photo.v1", RECORDINGS: "pdse.rig-recording.v1",
             OVERLAPS: "pdse.rig-overlap.v1"}
 _CAMERA_FIELDS = ("serial_a", "serial_b", "calibration_a", "calibration_b")
 
@@ -67,6 +71,24 @@ def cameras(record):
     return {key: record[key] for key in _CAMERA_FIELDS}
 
 
+def _validate_media(collection, item):
+    settings = item["settings"]
+    if (not isinstance(settings, dict) or not isinstance(item["name"], str) or not item["name"].strip()
+            or item["name"] != settings["name"] or type(item["count"]) is not int or item["count"] < 1
+            or type(item["complete"]) is not bool
+            or type(item["max_skew_us"]) is not int or not 0 <= item["max_skew_us"] <= settings["tolerance_us"]
+            or item["serial_a"] != settings["master_serial"] or item["serial_b"] != settings["subordinate_serial"]
+            or (item["calibration_id"] is not None and not _id(item["calibration_id"]))):
+        raise ValueError("Invalid dual-camera media manifest")
+    if collection == PHOTOS:
+        if (type(settings["count"]) is not int or not item["count"] <= settings["count"] <= 1000
+                or item["complete"] != (item["count"] == settings["count"])):
+            raise ValueError("Invalid paired photo count")
+    elif (not item["complete"] or type(settings["duration"]) is not int or not 1 <= settings["duration"] <= 3600
+          or not re.fullmatch("[0-9a-f]{64}", item["index_sha256"])):
+        raise ValueError("Invalid dual-camera video")
+
+
 def _validate(collection, key, item):
     try:
         if (not _id(key) or item["schema_version"] != _SCHEMAS[collection] or item["id"] != key
@@ -83,6 +105,8 @@ def _validate(collection, key, item):
                     or not isinstance(item["name"], str) or not _number(item["max_skew_us"])
                     or not isinstance(item["settings"], dict)):
                 raise ValueError("Invalid rig capture")
+        elif collection in (PHOTOS, RECORDINGS):
+            _validate_media(collection, item)
         elif not _id(item["capture_id"]):
             raise ValueError("Invalid source capture")
         elif collection == CALIBRATIONS:
@@ -117,15 +141,46 @@ def read_extrinsics(path):
     return _validate(CALIBRATIONS, item.get("id"), item)
 
 
+def media_collection(path):
+    """Recognize a session directory, including the previous rigs/<collection> layout."""
+    if not _id(path.name):
+        return None
+    if path.parent.name == "videos" or (path.parent.name == RECORDINGS and path.parent.parent.name == "rigs"):
+        return RECORDINGS
+    if path.parent.name == PHOTOS:
+        # An ordinary photo may have been given a 32-digit name outside PDSE.
+        if (path / "metadata.json").is_file() and not (path / "manifest.json").exists():
+            return None
+        return PHOTOS
+    return None
+
+
+def read_media_manifest(path):
+    collection = media_collection(path)
+    if not collection or path.is_symlink() or path.parent.is_symlink() or not path.is_dir():
+        raise ValueError("Invalid dual-camera session path")
+    return _validate(collection, path.name, _load(path / "manifest.json"))
+
+
 class RigRepository:
     def __init__(self, root):
         self.root = Path(root)
 
     def _folder(self, collection):
-        path = self.root / collection
+        path = (self.root.parent / MEDIA_FOLDERS[collection] if collection in MEDIA_FOLDERS
+                else self.root / collection)
         if collection not in _SCHEMAS or self.root.is_symlink() or path.is_symlink():
             raise ValueError("Invalid rig collection")
         return path
+
+    def legacy_media(self, collection):
+        if collection not in MEDIA_FOLDERS:
+            return
+        folder = self.root / collection
+        if not self.root.is_symlink() and not folder.is_symlink():
+            for path in folder.glob("*"):
+                if not path.is_symlink() and path.is_dir() and media_collection(path) == collection:
+                    yield path
 
     def path(self, collection, key):
         if not _id(key):
@@ -133,36 +188,50 @@ class RigRepository:
         path = self._folder(collection) / key
         if path.is_symlink():
             raise ValueError("A rig record cannot be a symlink")
+        if collection in MEDIA_FOLDERS and not path.exists():
+            legacy = self.root / collection / key
+            if not legacy.parent.is_symlink() and not legacy.is_symlink() and legacy.is_dir():
+                return legacy
         return path
 
     def read(self, collection, key):
         path = self.path(collection, key)
         if not path.is_dir():
             raise FileNotFoundError("Rig record does not exist")
-        return _validate(collection, key, _load(path / "manifest.json"))
+        item = (read_media_manifest(path) if collection in MEDIA_FOLDERS else
+                _validate(collection, key, _load(path / "manifest.json")))
+        if collection == RECORDINGS:
+            for name in ("a.mkv", "b.mkv", "pairs.jsonl"):
+                file = path / name
+                if file.is_symlink() or not file.is_file() or not file.stat().st_size:
+                    raise ValueError("Missing dual-camera recording data")
+        return item
 
     def _records(self, collection):
         items = []
-        for path in self._folder(collection).glob("*"):
-            if _id(path.name):
-                try:
-                    items.append(self.read(collection, path.name))
-                except (OSError, ValueError):
-                    continue
+        keys = {path.name for path in self._folder(collection).glob("*") if _id(path.name)}
+        keys.update(path.name for path in self.legacy_media(collection))
+        for key in keys:
+            try:
+                items.append(self.read(collection, key))
+            except (OSError, ValueError):
+                continue
         return sorted(items, key=lambda item: (-item["created"], item["id"]))
 
     def list(self):
         return {collection: self._records(collection) for collection in _SCHEMAS}
 
-    def latest_calibration(self, identity: dict) -> Optional[dict]:
+    def latest_calibration(self, identity: dict, *, as_of: Optional[float] = None) -> Optional[dict]:
         """Match the ordered devices and their factory calibrations, including stream modes."""
         expected = cameras(identity)
-        return next((item for item in self._records(CALIBRATIONS) if cameras(item) == expected), None)
+        return next((item for item in self._records(CALIBRATIONS)
+                     if (as_of is None or item["created"] <= as_of) and cameras(item) == expected), None)
 
     def pair(self, capture, index):
         if type(index) is not int or not 1 <= index <= capture["count"]:
             raise ValueError("Pair index outside the selected sequence")
-        path = self.path(CAPTURES, capture["id"]) / "{:04d}".format(index)
+        collection = PHOTOS if capture["schema_version"] == _SCHEMAS[PHOTOS] else CAPTURES
+        path = self.path(collection, capture["id"]) / "{:04d}".format(index)
         identity, _ = check_pair(path, index, capture["settings"])
         if identity != cameras(capture):
             raise ValueError("Camera order or factory calibration changed")

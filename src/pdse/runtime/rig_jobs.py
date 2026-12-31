@@ -5,36 +5,51 @@ from dataclasses import fields
 import json
 from pathlib import Path
 import shutil
+import signal
 import sys
 from tempfile import mkdtemp
-from typing import Optional, Protocol
+from typing import Optional
 
 from pdse.inputs.cameras.config import CameraConfig, RigCaptureConfig
+from pdse.inputs.recordings import RGBDRecording
 from pdse.pipeline.rig import check_board_sequence, check_overlap_inputs
 from pdse.runtime.workers import orbbec_command
 from pdse.utils.storage.calibrations import publish_snapshot
 from pdse.utils.storage.rig_pairs import describe_capture
-from pdse.utils.storage.rigs import CALIBRATIONS, CAPTURES, OVERLAPS, RigRepository, cameras
+from pdse.utils.storage.rig_recordings import describe_recording
+from pdse.utils.storage.rigs import CALIBRATIONS, CAPTURES, OVERLAPS, PHOTOS, RECORDINGS, cameras
 
 
-class RigCommand(Protocol):
+class RigCommand(ABC):
     collection: str
     total: Optional[int]
 
+    @abstractmethod
     def command(self, output, preview, environment) -> list:
-        ...
+        pass
 
+    @abstractmethod
     def result(self, output):
-        ...
+        pass
+
+    def can_publish(self, code, stopped):
+        return not code and not stopped
+
+    def check_completion(self, code, stopped, data, worker_error):
+        if stopped:
+            raise InterruptedError()
+        if code or not data or data.get("count", self.total) != self.total:
+            raise RuntimeError(worker_error or "Rig worker did not produce all requested results")
 
 
-class CapturePairs:
-    collection = CAPTURES
+class _CameraCommand(RigCommand):
+    """Share camera configuration and device identity checks across acquisition modes."""
+
     live = False
 
     def __init__(self, repository, options):
         self.options = dict(options)
-        self.preview_args = ["--rig-root", str(repository.root)]
+        self.preview_args = ["--rig-root", str(repository.root)] if self.collection == CAPTURES else []
         self.total = options.get("count")
         self.rig = RigCaptureConfig(**{field.name: options[field.name] for field in fields(RigCaptureConfig)
                                        if field.name in options})
@@ -51,12 +66,60 @@ class CapturePairs:
         return args
 
     def result(self, output):
-        # A killed worker can leave only its last, uncommitted pair in this directory.
-        shutil.rmtree(output / ".pair", ignore_errors=True)
-        data = describe_capture(output, self.options)
+        data = self.describe(output)
         if data:
             self.rig.check_serials(data["serial_a"], data["serial_b"])
         return data
+
+    @abstractmethod
+    def describe(self, output):
+        pass
+
+
+class CapturePairs(_CameraCommand):
+    collection = CAPTURES
+
+    def can_publish(self, code, stopped):
+        # Each completed pair is independently committed, even if the worker failed later.
+        return True
+
+    def describe(self, output):
+        # A killed worker can leave only its last, uncommitted pair in this directory.
+        shutil.rmtree(output / ".pair", ignore_errors=True)
+        return describe_capture(output, self.options)
+
+
+class PhotographRig(CapturePairs):
+    """Keep subject photo sequences out of the board calibration history."""
+
+    collection = PHOTOS
+
+
+class RecordRig(_CameraCommand):
+    collection = RECORDINGS
+
+    def can_publish(self, code, stopped):
+        # Stop requests a clean flush of both tracks, just like duration expiry.
+        return not code
+
+    def check_completion(self, code, stopped, data, worker_error):
+        if code:
+            raise RuntimeError(worker_error or "Dual-camera recording failed (exit {})".format(code))
+        if not data:
+            if stopped:
+                raise InterruptedError()
+            raise RuntimeError("No synchronized RGBD pairs recorded. Check duration, sync cables and camera roles.")
+
+    def describe(self, output):
+        return describe_recording(output, self.options, RGBDRecording)
+
+    @staticmethod
+    def has_recorded_data(output):
+        def nonempty(path):
+            return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+
+        return (not output.is_symlink() and nonempty(output / "pairs.jsonl")
+                and any(nonempty(output / side) for side in ("a.mkv", "b.mkv")))
 
 
 class PreviewRig(CapturePairs):
@@ -79,7 +142,7 @@ class PreviewRig(CapturePairs):
         self.total = count
 
 
-class _OfflineCommand(ABC):
+class _OfflineCommand(RigCommand):
     """Share the Microsoft SDK environment and check every derived result before publication."""
 
     @abstractmethod
@@ -149,7 +212,9 @@ class CheckOverlap(_OfflineCommand):
             raise ValueError("Missing overlap point cloud")
 
 
-RIG_COMMANDS = {"rig_preview": PreviewRig, "rig_capture": CapturePairs,
+RIG_CAMERA_COMMANDS = {"rig_preview": PreviewRig, "rig_capture": CapturePairs,
+                       "rig_recording": RecordRig, "rig_photo": PhotographRig}
+RIG_COMMANDS = {**RIG_CAMERA_COMMANDS,
                 "rig_calibration": CalibrateRig, "rig_overlap": CheckOverlap}
 
 
@@ -157,7 +222,7 @@ class RigJob:
     """Stage an entire run privately, then publish it once under the manager's cancellation lock."""
 
     def __init__(self, library, key, kind, options):
-        self.repository = RigRepository(library.folder("rigs"))
+        self.repository = library.rigs
         self.operation: RigCommand = RIG_COMMANDS[kind](self.repository, options)
         self.output = self.repository.path(self.operation.collection, key)
         self.key = key
@@ -181,22 +246,39 @@ class RigJob:
                     raise RuntimeError(worker_error or "Dual-camera preview failed")
                 info["status"] = "completed"
                 return
-        capture = self.operation.collection == CAPTURES
+        operation = self.operation
         staged = self.staging / "result"
-        data = self.operation.result(staged) if capture or (not code and not event.is_set()) else None
+        # SIGINT can arrive before the worker installs its graceful stop handler.
+        if event.is_set() and code in (-signal.SIGINT, 130) and not staged.exists():
+            raise InterruptedError()
+        data = operation.result(staged) if operation.can_publish(code, event.is_set()) else None
+        if data and operation.collection in (RECORDINGS, PHOTOS):
+            # Resolve against actual device identities, never a browser guess or a later calibration.
+            calibration = self.repository.latest_calibration(data, as_of=info["created"])
+            data["calibration_id"] = calibration["id"] if calibration else None
         with lock:
-            if data and (capture or not event.is_set()):
-                self.repository.publish(self.operation.collection, self.key, info["created"], staged, data)
-                info.update(output_id=self.key, captures_read=data.get("count", self.operation.total))
-            if event.is_set():
-                raise InterruptedError()
-            if code or not data or info["captures_read"] != self.operation.total:
-                raise RuntimeError(worker_error or "Rig worker did not produce all requested results")
+            if data and operation.can_publish(code, event.is_set()):
+                self.repository.publish(operation.collection, self.key, info["created"], staged, data)
+                info.update(output_id=self.key, captures_read=data.get("count", operation.total))
+                if operation.collection in (RECORDINGS, PHOTOS):
+                    info["calibration_id"] = data["calibration_id"]
+            operation.check_completion(code, event.is_set(), data, worker_error)
             info["status"] = "completed"
 
-    def cleanup(self, preview):
-        if self.staging:
-            shutil.rmtree(self.staging, ignore_errors=True)
+    def cleanup(self, preview, *, failed=False):
         for suffix in (".b.jpg", ".live.json", ".capture.json"):
             for extension in ("", ".tmp"):
                 preview.with_suffix(suffix + extension).unlink(missing_ok=True)
+        if not self.staging:
+            return None
+        # A late SDK/validation failure must not erase an otherwise recoverable session.
+        if failed and isinstance(self.operation, RecordRig):
+            try:
+                if self.operation.has_recorded_data(self.staging / "result"):
+                    recovery = self.staging.with_name(self.key + ".failed-recording")
+                    self.staging.rename(recovery)
+                    return recovery / "result"
+            except OSError:
+                return self.staging / "result"
+        shutil.rmtree(self.staging, ignore_errors=True)
+        return None

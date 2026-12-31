@@ -285,7 +285,7 @@ See the [VisualPanel guide](https://github.com/LtePrince/3D-VisualPanel) for acq
 
 ### Dual-camera capture and calibration
 
-Use **Calibration → Dual camera** in VisualPanel to check frame pairing, capture a board sequence, estimate camera extrinsics and inspect the aligned point clouds alongside both RGB feeds. Quantitative point-cloud overlap checks are available through the PDSE API. The workflow runs independently of the single-camera floor session, K4ABT and SKEL. Dedicated dual-camera capture of people, dual MKV recording and multi-view body fitting remain future work.
+Use **Calibration → Dual camera** in VisualPanel to check frame pairing, capture a board sequence, estimate camera extrinsics and inspect the aligned point clouds alongside both RGB feeds. Quantitative point-cloud overlap checks are available through the PDSE API. The workflow runs independently of the single-camera floor session, K4ABT and SKEL. Use **RGBD recording → Dual** for recordings or photos of a subject. Multi-view body fitting remains future work.
 
 #### Update an existing container
 
@@ -345,6 +345,25 @@ Leveling affects only the display. Both point sets remain in camera A coordinate
 5. After a calibration submitted on this page succeeds, VisualPanel rescans the cameras. Preview starts automatically with the previous settings if the selected serial numbers match the board sequence in A/B order. The cameras stay off if the pair differs, calibration fails or is cancelled, or you leave the page. Browsing history alone never starts preview. Use **Start camera** for manual startup.
 6. PDSE loads the newest matching calibration. Inspect the live clouds while both RGB feeds remain visible. The legend identifies **A · Master** and **B · Subordinate**. **Live clouds** filters the points to **A and B**, **A only** or **B only**. Orbit the view, choose a preset or select **Reset view**. Recalibrate after moving either camera.
 
+#### Record a subject with two cameras
+
+1. Stop the calibration preview before recording. Open **RGBD recording**, select **Dual** and verify the master and subordinate serial numbers against the sync wiring. Keep the camera mounts fixed. The default 1080p color, `NFOV_UNBINNED` depth and 15 FPS match the calibration panel.
+2. Select **Video** and set a duration, or **Photo** and set an interval and pair count. The paired RGB preview shows corrected depth and color skew. Startup counts toward video duration. **Stop & save recording** flushes both tracks. **Stop photos** preserves finished pairs.
+3. Inspect the output path and calibration ID in **Jobs**. PDSE links the newest valid calibration available at job start with matching ordered serials and factory calibration IDs. This includes the color and depth modes. With no match, `calibration_id` is `null` and raw capture still works. Recording never measures level or transforms the buffers.
+
+The API accepts `POST /api/v1/jobs/rig-recording` with `duration` (1–3600 seconds), or `POST /api/v1/jobs/rig-photo` with `count` (1–1000) and `delay` (0–300 seconds). Both accept a display `name`, require `master_serial` and `subordinate_serial`, and take the same indices and stream settings as preview. Obtain the index and serial pairs from `GET /api/v1/rigs/devices`. The service determines the calibration ID. Retrieve published sessions from `GET /api/v1/rigs` under `recordings` and `photos`.
+
+| Output under `outputs/` | Contents |
+| --- | --- |
+| `videos/<id>/` | `a.mkv`, `b.mkv`, `pairs.jsonl` and `manifest.json` |
+| `photos/<id>/` | `manifest.json` plus `0001/pair.json`, `0001/a/`, `0001/b/` and subsequent numbered pairs |
+
+Each MKV stores every SDK capture read from that camera. Use the index to find matching frames across the two tracks. The same frame number can refer to different times after a dropped frame. Only complete synchronized matches enter the index. A recording requires at least one match and successful playback checks on both closed files. If validation fails after data was recorded, check the job error for a private recovery path under `.jobs/`. These files are unverified.
+
+In **Resources**, each session appears once under **RGBD videos** or **RGBD photos** with a **DUAL** badge. The count refers to synchronized pairs. You can hide and restore the row, download the session as a ZIP, or confirm deletion of the entire session. The single-camera input selectors exclude these groups. You can still pass one MKV or one RGBD photo directory to the offline CLI.
+
+PDSE leaves existing sessions in place. To move older sessions manually, move each complete directory from `rigs/recordings/<id>/` to `videos/<id>/` or from `rigs/photos/<id>/` to `photos/<id>/`. Keep the ID unchanged and skip any destination that already exists. Board sequences stay under `rigs/captures/`.
+
 #### Capture a board sequence through the API
 
 The API serves the existing [ChArUco PDF](tools/charuco-7x5-35mm.pdf). To regenerate it from the detector's board definition, run `PYTHONPATH=src python3 tools/print_rig_board.py` from the repository root with the `rig` dependencies and ReportLab installed. The script writes the PDF beside itself. Only regeneration needs ReportLab.
@@ -366,7 +385,7 @@ While idle, choose two distinct devices from `GET /rigs/devices`. For `POST /job
 3. Leave the cameras fixed and capture a separate scene with depth variation in the shared field of view. Submit its `capture_id`, one-based `pair_index` and a compatible `calibration_id` to `POST /jobs/rig-overlap`. The transform uses column vectors, `p_A_mm = rotation @ p_B_mm + translation_mm`, in the original depth camera coordinates.
 4. Fetch the metrics and point sets from `GET /rigs/overlaps/{id}`. The median, P95 and fraction within 20 mm use nearest neighbors in both directions and weight each camera equally. They include occlusions and surfaces visible to only one camera. Only preview points are sampled. There is no ICP correction, automatic pass threshold or inferred anatomical accuracy.
 
-Each saved run has a directory in `outputs/rigs/{captures,calibrations,overlaps}/<id>/`. Its `manifest.json` survives restart. A capture stores `0001/pair.json` and two ordinary RGBD photo folders `0001/a/` and `0001/b/` for the first pair. Raw images remain unchanged. The overlap run also stores `cloud.json`.
+Each board or verification run has a directory in `outputs/rigs/{captures,calibrations,overlaps}/<id>/`. Its `manifest.json` survives restart. A capture stores `0001/pair.json` and two ordinary RGBD photo folders `0001/a/` and `0001/b/` for the first pair. Raw images remain unchanged. The overlap run also stores `cloud.json`.
 
 Board capture is independent of previous extrinsics, even when started from a live preview. New capture manifests and `pair.json` files omit the top-level `calibration_id`. PDSE ignores this legacy field, and `GET /rigs` omits it from older capture entries without rewriting saved files. Each camera’s factory calibration ID is still checked. [API and processing details](docs/impletement/architecture.md#dual-camera-workflow) cover the independent job commands and input validation.
 
@@ -378,16 +397,16 @@ Completed stages and diagnostics remain readable after later rejection/cancellat
 
 ## Data and Resource Paths
 
-The service creates these directories without moving existing files:
+The service uses the following resource directories.
 
 ```text
 outputs/
 ├── json/          # Keypoint results
-├── videos/        # RGBD MKV recordings
-├── photos/        # One complete folder per RGBD photo
+├── videos/        # Single MKVs and dual recording folders
+├── photos/        # Single RGBD photos and dual photo sessions
 ├── masks/         # Indexed, lossless body-mask groups
 ├── calibrations/  # Accepted floor references
-├── rigs/          # Synchronized sequences, camera extrinsics and overlap reports
+├── rigs/          # Board sequences, extrinsics and overlap reports
 ├── analyses/      # Photo-analysis manifests and stage artifacts
 ├── skeletons/     # One result.json and two OBJ files per saved fit
 └── .jobs/         # Private task logs, staging and preview files
@@ -466,6 +485,12 @@ With the API stopped and both cameras connected to the sync hub, this optional t
 
 ```bash
 PDSE_TEST_RIG=1 orbbec-exec python3 -B -m unittest discover -s /workspace/3D-PDSE/tests -p 'test_rig_capture.py' -v
+```
+
+To check dual video, stop the API and run this optional eight-second test from the normal SDK shell inside the container. It uses SDK indices 0 and 1 by default. Set `PDSE_TEST_MASTER_INDEX` and `PDSE_TEST_SUBORDINATE_INDEX` to match the wiring. The test opens the cameras in a separate Orbbec worker, checks both MKVs with Microsoft playback, and removes the temporary session when finished.
+
+```bash
+PDSE_TEST_RIG_VIDEO=1 python3 -B -m unittest discover -s tests -p 'test_rig_recording.py' -v
 ```
 
 Camera-test options are documented in [test_sdk_integration.py](tests/test_sdk_integration.py). Run camera and Microsoft playback tests in separate processes with their respective library environments.

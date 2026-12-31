@@ -9,6 +9,8 @@ import uuid
 from pdse.utils.storage.mask_resources import delete_mask_group, mask_group
 from pdse.utils.storage.permissions import create_output_directory
 from pdse.utils.storage.photos import PHOTO_FILES, photo_metadata
+from pdse.utils.storage.rig_resources import delete_rig_group, rig_group
+from pdse.utils.storage.rigs import MEDIA_FOLDERS, RECORDINGS, RigRepository, media_collection
 
 
 RESOURCE_DIRECTORIES = ("json", "videos", "photos", "masks", "calibrations", "analyses", "skeletons", "rigs", ".jobs")
@@ -28,6 +30,7 @@ class ResourceLibrary:
                 folder.mkdir(mode=0o700, exist_ok=True)
             else:
                 create_output_directory(folder, exist_ok=True)
+        self.rigs = RigRepository(self.folder("rigs"))
 
     def folder(self, name):
         folder = self.root / name
@@ -35,7 +38,17 @@ class ResourceLibrary:
             raise ValueError("Resource subdirectories must not be symlinks")
         return folder
 
-    def _check_allowed(self, path):
+    def _check_allowed(self, path, *, allow_dual=False):
+        if any(media_collection(parent) for parent in path.parents):
+            raise ValueError("Manage both cameras together by selecting the dual-camera session folder")
+        collection = media_collection(path)
+        if collection:
+            if not allow_dual:
+                raise ValueError("A dual-camera session cannot be used as a single-camera input")
+            # Legacy sessions may be on read-only mounts. Only the exact group under
+            # the selected library can pass the otherwise private rigs boundary.
+            if path.parent == self.root / "rigs" / collection:
+                return
         for root in self.allowed_roots:
             try:
                 relative = path.relative_to(root)
@@ -52,16 +65,18 @@ class ResourceLibrary:
     def identity(path):
         return hashlib.sha256(str(path).encode()).hexdigest()[:24]
 
-    def validate_path(self, path):
+    def validate_path(self, path, *, allow_dual=False):
         original = Path(path).expanduser()
         if original.is_symlink():
             raise ValueError("Resource paths must not be symlinks")
         path = original.resolve(strict=True)
-        self._check_allowed(path)
+        if media_collection(path) and (".." in original.parts or path != original.absolute()):
+            raise ValueError("Select the exact dual-camera session path")
+        self._check_allowed(path, allow_dual=allow_dual)
         if path.is_dir():
             if path == self.root or path in [self.root / name for name in RESOURCE_DIRECTORIES]:
                 raise ValueError("Select a data group, not a resource directory")
-            if (path.parent in (self.root / "photos", self.root / "masks")
+            if (media_collection(path) or path.parent in (self.root / "photos", self.root / "masks")
                     or (path / "metadata.json").is_file() or (path / "index.json").is_file()):
                 return path
             raise ValueError("Select an RGBD photo or masks folder, not a resource directory")
@@ -70,14 +85,25 @@ class ResourceLibrary:
         return path
 
     def inspect(self, path):
-        path = self.validate_path(path)
+        path = self.validate_path(path, allow_dual=True)
         stat = path.stat()
         masks = path.is_dir() and (path.parent == self.root / "masks" or (path / "index.json").is_file())
         item = {"id": self.identity(path), "name": path.name, "path": str(path),
                 "kind": "masks" if masks else "photo" if path.is_dir() else "json" if path.suffix.lower() == ".json" else "video",
                 "size": stat.st_size, "modified": stat.st_mtime,
                 "valid": True, "error": None}
-        if item["kind"] == "json":
+        collection = media_collection(path)
+        if collection:
+            item.update(camera_mode="dual", kind="video" if collection == RECORDINGS else "photo", size=0)
+            try:
+                record, files = rig_group(path)
+                item.update(name=record["name"], frames=record["count"], modified=record["created"],
+                            size=sum(file.stat().st_size for file in files), complete=record["complete"],
+                            serial_a=record["serial_a"], serial_b=record["serial_b"],
+                            calibration_id=record["calibration_id"])
+            except (OSError, ValueError) as error:
+                item.update(valid=False, error=str(error))
+        elif item["kind"] == "json":
             key = (str(path), stat.st_mtime_ns, stat.st_size)
             if key not in self._cache:
                 try:
@@ -111,15 +137,21 @@ class ResourceLibrary:
 
     def list(self):
         paths = [p for folder, suffix in (("json", ".json"), ("videos", ".mkv"))
-                 for p in (self.root / folder).iterdir() if p.suffix.lower() == suffix]
-        paths.extend(p for p in (self.root / "photos").iterdir() if p.is_dir() and not p.name.startswith("."))
-        paths.extend(p for p in (self.root / "masks").iterdir() if p.is_dir() and not p.name.startswith("."))
+                 for p in self.folder(folder).iterdir() if p.suffix.lower() == suffix]
+        paths.extend(p for p in self.folder("videos").iterdir() if p.is_dir() and media_collection(p))
+        paths.extend(p for p in self.folder("photos").iterdir() if p.is_dir() and not p.name.startswith("."))
+        paths.extend(p for p in self.folder("masks").iterdir() if p.is_dir() and not p.name.startswith("."))
+        for collection in MEDIA_FOLDERS:
+            paths.extend(self.rigs.legacy_media(collection))
         items = [self.inspect(p) for p in paths if not p.is_symlink()]
         return sorted(items, key=lambda p: (-p["modified"], p["name"]))
 
     def delete(self, path):
-        path = self.validate_path(path)
+        path = self.validate_path(path, allow_dual=True)
         if path.is_dir():
+            if media_collection(path):
+                delete_rig_group(path)
+                return
             if path.parent == self.root / "masks" or (path / "index.json").is_file():
                 delete_mask_group(path)
                 return

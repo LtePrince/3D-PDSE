@@ -1,4 +1,4 @@
-"""Orbbec worker capturing synchronized RGBD photo pairs under one camera job."""
+"""Orbbec worker for dual-camera preview, paired photos and synchronized recording."""
 
 import argparse
 import json
@@ -11,6 +11,7 @@ from pdse.inputs.cameras.config import CameraConfig, RigCaptureConfig
 from pdse.inputs.cameras.factory import create_camera
 from pdse.inputs.cameras.rig import preview_pairs, synchronized_pairs
 from pdse.runtime.rig_preview import RigPreview
+from pdse.runtime.rig_recording import record_pair_video
 from pdse.utils.storage.calibrations import publish_snapshot
 from pdse.utils.storage.rig_pairs import write_pair
 
@@ -87,7 +88,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--preview", required=True, type=Path)
-    parser.add_argument("--live", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true")
+    mode.add_argument("--duration", type=int, help="Record paired MKVs for this many wall-clock seconds")
     calibration = parser.add_mutually_exclusive_group()
     calibration.add_argument("--extrinsics", type=Path)
     calibration.add_argument("--rig-root", type=Path)
@@ -112,8 +115,11 @@ def main(argv=None):
                            args.tolerance_us, args.exposure_us, master_serial=args.master_serial,
                            subordinate_serial=args.subordinate_serial)
     try:
-        photograph_pairs(config, rig, args.output, args.preview, args.delay, stop, args.count,
-                         live=args.live, extrinsics=args.extrinsics, rig_root=args.rig_root)
+        if args.duration is not None:
+            record_pair_video(config, rig, args.output, args.preview, args.duration, stop)
+        else:
+            photograph_pairs(config, rig, args.output, args.preview, args.delay, stop, args.count,
+                             live=args.live, extrinsics=args.extrinsics, rig_root=args.rig_root)
     except InterruptedError:
         if not stop.is_set():
             raise

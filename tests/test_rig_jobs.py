@@ -89,7 +89,7 @@ class RigLevelStorageTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HTTP, "Install pdse[api] and httpx")
-class RigJobTests(unittest.TestCase):
+class RigHttpCase(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient
         from pdse.api.app import create_app
@@ -117,6 +117,8 @@ class RigJobTests(unittest.TestCase):
         self.assertFalse(list((self.base / ".jobs").glob("*.rig-*")))
         return info
 
+
+class RigJobTests(RigHttpCase):
     def capture(self, count=1, views=None):
         def run(command, **kwargs):
             self.assertIn("orbbec-exec", command[1])
