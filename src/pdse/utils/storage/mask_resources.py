@@ -11,6 +11,7 @@ import zipfile
 import zlib
 
 from pdse.utils.storage.masks import SCHEMA
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE, create_output_directory
 
 
 MAX_MASK_BYTES = 512 * 1024 ** 2
@@ -151,13 +152,13 @@ def import_mask_archive(archive_path, destination):
                 names.append(relative)
             if len(set(names)) != len(names) or sum(member.file_size for member in members) > MAX_MASK_BYTES:
                 raise ValueError("Masks archive has duplicate files or exceeds 512 MB")
-            destination.mkdir(mode=0o755)
+            create_output_directory(destination)
             created = True
-            (destination / "frames").mkdir()
+            create_output_directory(destination / "frames")
             for member, name in zip(members, names):
                 with archive.open(member) as source, (destination / str(name)).open("xb") as target:
                     shutil.copyfileobj(source, target)
-                (destination / str(name)).chmod(0o644)
+                (destination / str(name)).chmod(OUTPUT_FILE_MODE)
             mask_group(destination, verify=True)
     except BaseException as error:
         if created:

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import threading
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from starlette.background import BackgroundTask
 
 from pdse.analysis.posture import analyze_posture
+from pdse.api.rigs import rig_routes
 from pdse.api.schemas import AnalysisRequest, FileAction, InferenceRequest, RecordingRequest, PhotoRequest, SkeletonRequest
 from pdse.inputs.preview import read_rgb_preview
 from pdse.runtime.jobs import JobManager
@@ -26,6 +27,7 @@ from pdse.types.skeleton import SkeletonFitError
 from pdse.utils.storage.calibrations import list_calibrations
 from pdse.utils.storage.library import ResourceLibrary
 from pdse.utils.storage.mask_resources import MAX_MASK_BYTES, import_mask_archive, mask_archive
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE
 from pdse.utils.storage.photos import MAX_PHOTO_BYTES, import_photo_archive, photo_archive, read_photo
 from pdse.utils.storage.analyses import artifact_path, read_manifest
 from pdse.utils.storage.skel_models import available_templates
@@ -57,6 +59,7 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         jobs.close()
 
     app = FastAPI(title="3D-PDSE local service", lifespan=lifespan)
+    app.include_router(rig_routes(library, jobs))
     allowed_origins = origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
     app.add_middleware(CORSMiddleware, allow_origins=allowed_origins,
                        allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type"])
@@ -79,8 +82,10 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
 
     @app.exception_handler(RequestValidationError)
     async def request_error(request, error):
-        if request.url.path in ("/api/v1/jobs/skeleton", "/api/v1/skeletons", "/api/v1/skeletons/file",
-                                "/api/v1/analyses/posture"):
+        if (request.url.path.startswith(("/api/v1/jobs/rig-", "/api/v1/rigs/"))
+                or request.url.path.endswith("/rig-capture")
+                or request.url.path in ("/api/v1/jobs/skeleton", "/api/v1/skeletons", "/api/v1/skeletons/file",
+                                        "/api/v1/analyses/posture")):
             first = error.errors()[0]
             message = "{}: {}".format(".".join(map(str, first["loc"])), first["msg"])
             return JSONResponse({"detail": message, "code": "invalid_request"}, status_code=422)
@@ -293,7 +298,6 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
                     if destination.exists():
                         raise FileExistsError(destination)
                     group.rename(destination)
-                    destination.chmod(0o755)
                 return store.inspect(destination)
             if suffix == ".json":
                 store.read_json(temporary)
@@ -303,8 +307,8 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
                         raise ValueError("The uploaded file is not an MKV container")
             if await request.is_disconnected():
                 raise HTTPException(499, "Upload disconnected")
+            temporary.chmod(OUTPUT_FILE_MODE)
             os.link(temporary, destination)
-            destination.chmod(0o644)
             return store.inspect(destination)
         finally:
             temporary.unlink(missing_ok=True)
@@ -402,9 +406,9 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         return jobs.get(job_id)
 
     @app.get("/api/v1/jobs/{job_id}/preview")
-    def preview(job_id: str):
-        return Response(jobs.preview(job_id), media_type="image/jpeg",
-                        headers={"Cache-Control": "no-store"})
+    def preview(job_id: str, camera: Literal["a", "b"] = "a"):
+        data = jobs.preview(job_id) if camera == "a" else jobs.preview(job_id, camera)
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/jobs/{job_id}/stop")
     def stop(job_id: str):

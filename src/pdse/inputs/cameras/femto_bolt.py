@@ -27,6 +27,12 @@ class FemtoBoltCamera:
             raise RuntimeError("Camera is not open")
         return self._adapter.calibration
 
+    @property
+    def serial_number(self):
+        if self._adapter is None:
+            raise RuntimeError("Camera is not open")
+        return self._adapter.metadata["serial_number"]
+
     def read(self):
         if self._adapter is None:
             raise RuntimeError("Camera is not open")

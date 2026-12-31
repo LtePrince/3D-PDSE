@@ -48,7 +48,7 @@ Current analysis accepts complete photo groups or compatible recordings with the
 - Offline research: repeat analysis and compare results for images, videos, and RGBD recordings.
 - Integration and demonstration: provide synchronized images, keypoints, skeletons, and analysis results to the visualization frontend.
 
-The current scope targets one input source. Keypoint inference retains every SDK-returned body and its session-scoped tracking ID; VisualPanel can select between returned bodies. Back-surface analysis requires exactly one unambiguous tracked person in a back-facing photo. Cross-session identity, multi-person surface analysis, and explicit loss/redetection trajectory analysis are not implemented. Multi-camera fusion, cross-camera association, and scene localization require a separate design.
+Pose inference and back analysis each consume one input. Dual-camera sequences have a separate calibration workflow. Keypoint inference retains every SDK-returned body and its session-scoped tracking ID; VisualPanel can select between returned bodies. Back-surface analysis requires exactly one unambiguous tracked person in a back-facing photo. Cross-session identity, multi-person surface analysis, and explicit loss/redetection trajectory analysis are not implemented. Multi-camera body fitting, cross-camera person association and scene localization remain planned.
 
 ## 3. Core Features
 
@@ -141,6 +141,34 @@ Persist versioned manifests, per-stage artifacts, parameters, quality, candidate
 
 Clothing, occlusion, limited visible surface, and camera-pose mismatch limit interpretation. The back candidate is not anatomical part segmentation, and the surface line is not measured vertebral anatomy. Sampling intervals and evidence scores do not establish measurement accuracy or anatomical probabilities. Video frame selection/fusion and asymmetry remain planned extensions of this route.
 
+### 3.8 Synchronized RGBD pairs and camera extrinsics
+
+VisualPanel scans connected cameras on entering **Calibration → Dual camera** and after preview stops. Use **Rescan cameras** after changing USB connections while idle. The A/master and B/subordinate dropdowns above **Start camera** show SDK indices and serial numbers. Each dropdown disables the other role’s camera. Check the preselected pair against the wiring and use **Swap roles** if needed. Starting requires two distinct devices. PDSE checks the selected serial numbers when opening the cameras.
+
+Connect both wired Femto Bolts to the same host. The top right of **RGB preview** shows VisualPanel’s fixed 1080p color resolution, `NFOV_UNBINNED` depth mode, 15 FPS and ±1000 µs skew tolerance even before startup. **Camera and sync settings** lets you adjust only the shared **Exposure** and **B delay**. API clients can configure all six parameters.
+
+The page shows startup progress, both RGB views and the pairing state. The signed depth and color skews in µs each equal the B timestamp minus the A timestamp minus the B delay. Both images can be visible before the frames synchronize. A preview expires after ten minutes and saves no sequence. Leaving the page stops a preview opened there.
+
+The [PDSE API](../impletement/architecture.md#dual-camera-workflow) supports direct capture and starting a sequence on open preview cameras. The service saves only complete, synchronized RGBD pairs, including both serial numbers, factory calibration IDs, original buffers and timing metadata. A stop preserves completed pairs. All rig jobs share the global job slot.
+
+In **Board capture**, download **ChArUco PDF**, print the [7 × 5 board](../../tools/charuco-7x5-35mm.pdf) at actual size and measure one square. Set **Sequence name** (default `dual`), **Pair count** (5–40, default 12) and **Interval / s** (default 2). **Capture RGBD pairs** requires a live synchronized preview from the selected cameras. It starts capture on the same open cameras. Vary the board pose in the common field of view between shots. Capture continues after navigation. **Stop camera** keeps completed pairs.
+
+While idle, choose a saved **Board sequence** under **Extrinsic calibration**, enter the actual **Measured square / mm** (default 35) and select **Calibrate sequence**. You can follow progress or cancel. The page shows reprojection RMS, baseline, used and rejected pair counts and an **Extrinsics JSON** download for the saved result.
+
+PDSE matches corner IDs and fits the two color views with factory intrinsics fixed. It rejects poorly supported views and converts the solution to a rigid transform from depth B to depth A in millimeters. It reports the baseline, per-view errors, global reprojection RMS and rejected pairs. This transform is separate from the floor reference. Recalibrate if a mount moves.
+
+Board sequences and their pairs retain both factory calibration IDs and are independent of previous extrinsics. New records omit the top-level `calibration_id`. PDSE ignores that field in older captures. Each successful calibration creates its own `outputs/rigs/calibrations/<id>/manifest.json` with a `capture_id` identifying the source sequence. Live preview automatically selects the newest valid extrinsics matching both serial numbers and factory calibration IDs in A/B order.
+
+After a calibration submitted on this page succeeds, VisualPanel rescans the cameras. Preview starts automatically with the previous settings if the selected serial numbers match the board sequence in A/B order. The cameras stay off if the pair differs, calibration fails or is cancelled, or you leave the page. Browsing history alone never starts preview. Use **Start camera** for manual startup.
+
+When master A’s serial number matches the saved sequence, **Calibrate sequence** includes its `master_index`. PDSE collects about 10 seconds of IMU and depth data from A. Keep A stationary with the floor visible. An unchanged setup can reuse an existing sequence. Omitting `master_index` runs the offline extrinsic solve only. A failed level measurement still allows a valid extrinsic result.
+
+Only the new extrinsic result stores a valid `level`. The board sequence and single-camera floor history remain unchanged. Preview startup reads the latest matching result without measuring again. Both clouds share a display rotation with +Y down. `floor` adds a measured grid and `gravity` corrects tilt only. Without a valid level, the viewer indicates that the clouds remain in camera A coordinates. **Front** is the initial and reset view.
+
+**Point cloud preview** stays below **RGB preview** and automatically replaces its placeholder with live points once matching extrinsics and valid synchronized depth data from both cameras are available. PDSE supplies both clouds in depth A coordinates at up to 5 Hz and 4,000 points per view. The legend identifies **A · Master** and **B · Subordinate**. **Live clouds** filters the points to **A and B**, **A only** or **B only**. Orbit, view presets and **Reset view** leave both RGB feeds visible.
+
+For verification, submit a saved `capture_id`, a one-based `pair_index` and a compatible `calibration_id` to the overlap API. Prefer a new sequence with unchanged mounts. PDSE projects the full depth buffers independently and transforms cloud B to camera A. Median distance, P95 and the fraction within 20 mm use bidirectional nearest neighbors with equal weight per camera, including non-overlapping surfaces. Display sampling has no effect on metrics. No further alignment is fitted. This check describes scene agreement. It cannot establish joint accuracy. Dedicated dual-camera capture of people and multi-view SKEL fitting remain future work.
+
 ## 4. Execution and Invocation
 
 ### 4.1 Independent Module
@@ -170,7 +198,7 @@ The following lifecycle requirements apply to supported workflows; RGB analysis,
 
 Use `source_file` and `input_type` in `GET /api/v1/skeletons` to match a fit to a photo or recording. Pass the selected `id` to `GET /api/v1/analyses/posture?skeleton_id=…&directory=outputs` in the same resource directory. This read-only request returns the report with `skeleton_id` and creates no job or saved analysis.
 
-FastAPI supports resources, acquisition, offline inference, floor calibration, photo surface analysis, SKEL fitting, job cancellation and SSE updates. The calibration stream is separate. Capabilities report installed templates by file availability. The worker checks CUDA when fitting. The service does not enumerate connected cameras or provide real-time pose sessions.
+FastAPI supports resources, camera discovery, acquisition, offline inference, floor calibration, photo surface analysis, SKEL fitting, job cancellation and SSE updates. The calibration stream is separate. Capabilities report installed templates by file availability. The worker checks CUDA when fitting. Real-time pose sessions remain outside the current scope.
 
 - Wrap the core module in a FastAPI service to expose analysis capabilities consistent with the command line.
 - Support submission of offline analysis tasks, progress queries, result retrieval, and cancellation.
@@ -205,6 +233,8 @@ Raw inference results must remain distinguishable from smoothed, completed, or c
 Images, depth data, and analysis results for the same frame must be accurately associated. Distinguish acquisition times from processing completion times to avoid interpreting inference latency as human motion time.
 
 Results support persistence and export. Raw-data recording must be configurable and retain the correspondence between inputs and results. Users explicitly control the storage and access scope of data containing human images.
+
+Newly published resources under `outputs/` use directory mode `0755` and file mode `0644`. Host users with access to the parent path can read these resources. Only the owner has write permission. Logs, staging data and previews under `outputs/.jobs/` remain private.
 
 ## 6. Boundary with 3D-VisualPanel
 

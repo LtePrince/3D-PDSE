@@ -5,6 +5,8 @@ import math
 import os
 from pathlib import Path
 
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE
+
 
 def list_calibrations(directory):
     """Discover accepted floor references independently of in-memory camera jobs."""
@@ -54,8 +56,8 @@ def save_calibration(directory, session_id, attempt_id, result):
             created = True
             json.dump(result, stream, indent=2, allow_nan=False)
             stream.write("\n")
+        temporary.chmod(OUTPUT_FILE_MODE)
         os.link(temporary, path)
-        path.chmod(0o644)
     finally:
         if created:
             temporary.unlink(missing_ok=True)

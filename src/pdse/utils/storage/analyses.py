@@ -8,6 +8,7 @@ import tempfile
 import time
 
 from pdse.types.analysis import ARTIFACTS, SCHEMA, STAGES
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE, create_output_directory
 
 
 def atomic_json(path, data, replace=False):
@@ -21,7 +22,7 @@ def atomic_json(path, data, replace=False):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.chmod(0o644)
+        temporary.chmod(OUTPUT_FILE_MODE)
         if replace:
             os.replace(temporary, path)
         else:
@@ -48,7 +49,7 @@ def read_manifest(directory):
 
 def create_run(directory, request):
     directory = Path(directory)
-    directory.mkdir(mode=0o755)
+    create_output_directory(directory)
     created = time.time()
     manifest = {"schema_version": SCHEMA, "id": request["id"], "input_type": "rgbd_photo",
                 "status": "running", "stage": None, "revision": 0, "created": created, "updated": created,

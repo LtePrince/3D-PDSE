@@ -7,10 +7,11 @@ import re
 import uuid
 
 from pdse.utils.storage.mask_resources import delete_mask_group, mask_group
+from pdse.utils.storage.permissions import create_output_directory
 from pdse.utils.storage.photos import PHOTO_FILES, photo_metadata
 
 
-RESOURCE_DIRECTORIES = ("json", "videos", "photos", "masks", "calibrations", "analyses", "skeletons", ".jobs")
+RESOURCE_DIRECTORIES = ("json", "videos", "photos", "masks", "calibrations", "analyses", "skeletons", "rigs", ".jobs")
 MAX_JSON_BYTES = 50 * 1024 * 1024
 
 
@@ -20,9 +21,13 @@ class ResourceLibrary:
         self.allowed_roots = [Path(p).resolve() for p in allowed_roots]
         self._check_allowed(self.root)
         self._cache = {}
-        self.root.mkdir(parents=True, exist_ok=True)
+        create_output_directory(self.root, parents=True, exist_ok=True)
         for name in RESOURCE_DIRECTORIES:
-            self.folder(name).mkdir(exist_ok=True)
+            folder = self.folder(name)
+            if name == ".jobs":
+                folder.mkdir(mode=0o700, exist_ok=True)
+            else:
+                create_output_directory(folder, exist_ok=True)
 
     def folder(self, name):
         folder = self.root / name
@@ -38,8 +43,8 @@ class ResourceLibrary:
                 continue
             # Neither a private staging file nor the manifest of a published
             # result group is a standalone keypoint resource for reading/deletion.
-            if ".jobs" in relative.parts or "skeletons" in relative.parts:
-                raise ValueError("Select a public resource outside the job and skeleton directories")
+            if {".jobs", "skeletons", "rigs"}.intersection(relative.parts):
+                raise ValueError("Select a public resource outside job, skeleton and rig directories")
             return
         raise ValueError("Path is outside the service's allowed roots: {}".format(path))
 

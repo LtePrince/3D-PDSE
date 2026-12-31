@@ -17,6 +17,7 @@ from pdse.types.skeleton import (LEGACY_SCHEMA, SCHEMA, SkeletonFit, SkeletonFit
 from pdse.utils.processing.k4abt_skel import MAPPING_VERSION
 from pdse.utils.storage.analyses import atomic_json
 from pdse.utils.storage.library import MAX_JSON_BYTES
+from pdse.utils.storage.permissions import OUTPUT_DIR_MODE, OUTPUT_FILE_MODE, create_output_directory
 
 
 MESHES = {"skeleton": "skeleton.obj", "skin": "skin.obj"}
@@ -84,6 +85,7 @@ def write_obj(path: Path, mesh: TriangleMesh) -> None:
                 stream.write("f {} {} {}\n".format(*(i + 1 for i in face)))
             stream.flush()
             os.fsync(stream.fileno())
+        path.chmod(OUTPUT_FILE_MODE)
     except BaseException:
         path.unlink(missing_ok=True)
         raise
@@ -238,7 +240,8 @@ def write_skeleton_result(directory: Path, result: SkeletonFit, provenance: dict
         "quality": result.quality, "optimization": result.optimization,
     }
     directory = Path(directory)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    create_output_directory(directory.parent, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700)
     written = []
     try:
         _validate_manifest(manifest)
@@ -248,6 +251,8 @@ def write_skeleton_result(directory: Path, result: SkeletonFit, provenance: dict
             written.append(path)
         # Only a published result.json makes the pair of OBJ files a complete result.
         atomic_json(directory / "result.json", manifest)
+        written.append(directory / "result.json")
+        directory.chmod(OUTPUT_DIR_MODE)
     except BaseException:
         for path in written:
             path.unlink(missing_ok=True)

@@ -83,6 +83,10 @@ RUN python3 -m pip install --no-cache-dir 'numpy==1.24.4' 'scipy==1.10.1' \
         'torch==2.4.1+cu121' \
     && python3 -c 'import numpy, scipy.sparse, torch; assert torch.version.cuda == "12.1"; print(numpy.__version__, scipy.__version__, torch.__version__)'
 
+# The offline dual-camera worker detects ChArUco boards without a desktop runtime.
+RUN python3 -m pip install --no-cache-dir 'opencv-contrib-python-headless==4.10.0.84' \
+    && python3 -c 'import cv2; assert hasattr(cv2.aruco, "CharucoDetector")'
+
 WORKDIR /workspace/3D-PDSE
 
 # The project mount includes the pinned SKEL submodule. Keep weights outside the image.

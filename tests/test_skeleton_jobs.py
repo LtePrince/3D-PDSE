@@ -78,7 +78,7 @@ class SkeletonJobTests(unittest.TestCase):
         self.assertEqual(snapshot["finished_revision"], snapshot["revision"])
         return self.manager.get(job["id"])
 
-    def test_publish_complete_private_result_and_emit_completion(self):
+    def test_publish_complete_readable_result_and_emit_completion(self):
         workers = []
 
         def worker(*args, **kwargs):
@@ -100,7 +100,10 @@ class SkeletonJobTests(unittest.TestCase):
         self.assertEqual(workers[0].output.parent.parent, self.library.root / ".jobs")
         self.assertNotIn("orbbec-exec", workers[0].command)
         self.assertIn(str(self.library.root.parent / "weights" / "v1.1.1"), workers[0].command)
-        self.assertEqual((self.root / done["skeleton_id"]).stat().st_mode & 0o777, 0o700)
+        published = self.root / done["skeleton_id"]
+        self.assertEqual(published.stat().st_mode & 0o777, 0o755)
+        for name in ("result.json", "skeleton.obj", "skin.obj"):
+            self.assertEqual((published / name).stat().st_mode & 0o777, 0o644, name)
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.options["keypoints_sha256"])
 
     def test_repeated_recording_fits_use_capture_name_and_never_overwrite_a_short_id(self):

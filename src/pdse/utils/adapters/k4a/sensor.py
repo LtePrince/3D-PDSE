@@ -1,9 +1,21 @@
 """Native camera ownership; Orbbec library selection happens at process launch."""
 
+import ctypes as ct
 import json
 import os
 
 from pdse.utils.adapters.k4a._native import NativeLibrary, SourceAdapter
+
+
+def camera_devices() -> dict:
+    native = NativeLibrary()
+    try:
+        discover = native.lib.pdse_camera_devices
+    except AttributeError as error:
+        raise RuntimeError("Camera discovery is unavailable. Rebuild the pdse_k4a target.") from error
+    discover.argtypes = []
+    discover.restype = ct.c_char_p
+    return native.read_json(discover())
 
 
 class Sensor(SourceAdapter):
@@ -11,6 +23,12 @@ class Sensor(SourceAdapter):
         native = NativeLibrary()
         settings = json.dumps(config).encode()
         super().__init__(native, native.lib.pdse_camera_open(settings))
+        # Older ABI 3 bridges silently ignore new JSON keys and start standalone.
+        if config.get("wired_sync_mode", "standalone") != "standalone":
+            if any(self.metadata.get(key) != config[key] for key in (
+                    "wired_sync_mode", "subordinate_delay_off_master_usec")):
+                self.close()
+                raise RuntimeError("Native bridge did not configure wired sync; rebuild the pdse_k4a target")
 
     def start_recording(self, path) -> None:
         if not self._handle:

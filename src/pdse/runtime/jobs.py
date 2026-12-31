@@ -1,5 +1,6 @@
 """Serialized recording/inference jobs with SDK environments isolated in processes."""
 
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,10 @@ import time
 import uuid
 
 from pdse.inputs.recordings import RGBDRecording
+from pdse.runtime.camera_discovery import discover_cameras
+from pdse.runtime.rig_jobs import RIG_COMMANDS, RigJob
+from pdse.runtime.rig_preview import read_preview_snapshot
+from pdse.runtime.workers import SOURCE_ROOT, orbbec_command, worker_environment
 from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
 from pdse.types.skeleton import SkeletonFitError
 from pdse.utils.storage.skel_models import available_templates, model_dir
@@ -21,9 +26,13 @@ from pdse.utils.storage.skeleton import keypoint_snapshot, read_skeleton_result,
 from pdse.utils.storage.photos import read_photo
 from pdse.utils.storage.calibrations import publish_snapshot
 from pdse.utils.storage.masks import SCHEMA as MASKS_SCHEMA, masks_destination
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE
 from pdse.pipeline.back_surface import prepare_photo_analysis
 from pdse.utils.storage.analyses import AnalysisRun, create_run, read_manifest
 from pdse.types.analysis import STAGES as ANALYSIS_STAGES
+
+
+CAMERA_JOBS = ("recording", "photo", "calibration", "rig_capture", "rig_preview")
 
 
 class JobManager:
@@ -37,13 +46,37 @@ class JobManager:
         self._finished_revision = 0
         self._latest_job = None
         self.active = None
+        self._discovery = None
         self.closed = False
+
+    def camera_devices(self):
+        # Share concurrent scans without holding the job/event lock during SDK calls.
+        with self.lock:
+            if self.closed or self.active:
+                raise RuntimeError("Wait for the active job to finish before scanning cameras.")
+            if not self.camera_library.is_file():
+                raise RuntimeError("The Orbbec camera library is missing.")
+            scan = self._discovery
+            if scan is None:
+                self._discovery = Future()
+        if scan is not None:
+            return scan.result()
+        try:
+            result = discover_cameras()
+            self._discovery.set_result(result)
+            return result
+        except Exception as error:
+            self._discovery.set_exception(error)
+            raise
+        finally:
+            with self.lock:
+                self._discovery = None
 
     def create(self, library, kind, source=None, **options):
         with self.lock:
             if self.closed or self.active:
                 raise RuntimeError("Another capture, inference or analysis job is active; stop it or wait for completion")
-            if kind not in ("recording", "photo", "inference", "calibration", "analysis", "skeleton"):
+            if kind not in (*RIG_COMMANDS, "recording", "photo", "inference", "calibration", "analysis", "skeleton"):
                 raise ValueError("Unknown job kind")
             if kind == "skeleton":
                 source = library.validate_path(source)
@@ -51,10 +84,16 @@ class JobManager:
                 raise FileNotFoundError(source)
             if kind == "inference" and not self.model_path.is_file():
                 raise FileNotFoundError("Body tracking model is missing: {}".format(self.model_path))
-            if kind in ("recording", "photo", "calibration") and not self.camera_library.is_file():
+            leveling = kind == "rig_calibration" and options.get("master_index") is not None
+            if (kind in CAMERA_JOBS or leveling) and self._discovery is not None:
+                raise RuntimeError("Wait for camera discovery to finish before starting capture.")
+            if kind in CAMERA_JOBS and not self.camera_library.is_file():
                 raise FileNotFoundError("Orbbec camera library is missing: {}".format(self.camera_library))
             job_id = uuid.uuid4().hex
-            if kind == "recording":
+            if kind in RIG_COMMANDS:
+                rig = RigJob(library, job_id, kind, options)
+                output = rig.output
+            elif kind == "recording":
                 capture_settings = "_{}_{}_{}fps".format(options["color"], options["depth"], options["fps"])
                 output = library.destination(options.get("name", "femto-bolt"), "video", stem_suffix=capture_settings)
             elif kind == "photo":
@@ -86,6 +125,11 @@ class JobManager:
                    "photo_count": options.get("count", 1) if kind == "photo" else None,
                    "output_ids": []}
             state = {"info": job, "event": threading.Event(), "process": None, "output": output, "library": library}
+            if kind in RIG_COMMANDS:
+                state["rig"] = rig
+                job.update(photo_count=rig.operation.total, source_id=options.get("capture_id"))
+                if kind == "rig_preview":
+                    job["calibration_id"] = options.get("calibration_id")
             if kind == "skeleton":
                 job.update(**template, frame_id=observation.frame_id, body_id=observation.body_id,
                            timestamp_usec=observation.timestamp_usec, keypoints_sha256=options["keypoints_sha256"],
@@ -155,20 +199,50 @@ class JobManager:
                 self._publish(state["info"])
             return dict(state["info"])
 
-    def preview(self, job_id):
+    def preview(self, job_id, camera="a"):
         with self.lock:
             info = self.get(job_id)
+            dual = info["kind"] in ("rig_preview", "rig_capture")
+            if camera not in ("a", "b") or (camera == "b" and not dual):
+                raise ValueError("Invalid preview camera for this job")
             if info["kind"] == "photo" and info["status"] in ("completed", "cancelled", "failed"):
                 if time.time() >= (info.get("preview_until") or 0):
                     raise FileNotFoundError("Photo preview has expired")
                 return (self.jobs[job_id]["last_photo"] / "color.jpg").read_bytes()
-            if info["kind"] not in ("recording", "photo") or info["status"] != "running":
+            if (not dual and info["kind"] not in ("recording", "photo")) or info["status"] != "running":
                 raise FileNotFoundError("No live preview for this job")
             path = self.jobs[job_id]["preview"]
+            if camera == "b":
+                path = path.with_suffix(".b.jpg")
             # Never display an old frame as a live camera feed.
             if not path.is_file() or time.time() - path.stat().st_mtime > 3:
                 raise FileNotFoundError("Waiting for a live RGB frame")
             return path.read_bytes()
+
+    def rig_preview(self, job_id, *, include_rgb=False):
+        with self.lock:
+            info = self.get(job_id)
+            if info["kind"] not in ("rig_preview", "rig_capture") or info["status"] != "running":
+                raise FileNotFoundError("No live dual-camera preview for this job")
+            path = self.jobs[job_id]["preview"].with_suffix(".live.json")
+        # Keep large preview reads outside the job control lock.
+        snapshot = read_preview_snapshot(path, include_rgb)
+        if snapshot is None and not include_rgb:
+            raise FileNotFoundError("Waiting for a fresh dual-camera preview")
+        return snapshot
+
+    def capture_rig(self, job_id, library, *, name, count, delay):
+        with self.lock:
+            info = self.get(job_id)
+            if (self.closed or self.active != job_id or info["kind"] != "rig_preview"
+                    or info["status"] != "running" or info["directory"] != str(library.root)):
+                raise RuntimeError("No running preview for this directory")
+            state = self.jobs[job_id]
+            state["rig"].capture(state["preview"], name, count, delay)
+            state["info"].update(kind="rig_capture", photo_count=count, delay=delay)
+            state["info"].pop("calibration_id", None)
+            self._publish(state["info"])
+            return dict(state["info"])
 
     def busy(self, path):
         with self.lock:
@@ -326,19 +400,18 @@ class JobManager:
         try:
             if state["event"].is_set():
                 raise InterruptedError("Job cancelled before startup")
-            environment = os.environ.copy()
-            package_root = str(Path(__file__).resolve().parents[2])
-            environment["PYTHONPATH"] = package_root + os.pathsep + environment.get("PYTHONPATH", "")
-            if info["kind"] in ("recording", "photo", "calibration"):
-                wrapper = shutil.which("orbbec-exec") or (Path(__file__).resolve().parents[3] / "docker/orbbec-exec")
-                command = ["sh", str(wrapper), sys.executable, "-m", "pdse.runtime.capture",
-                           "--output", str(partial), "--preview", str(state["preview"]),
-                           "--color", options.get("color", "720p"), "--depth", options.get("depth", "NFOV_UNBINNED"),
-                           "--fps", str(options.get("fps", 15))]
+            environment = worker_environment()
+            if "rig" in state:
+                command = state["rig"].command(library.folder(".jobs"), state["preview"], environment)
+            elif info["kind"] in ("recording", "photo", "calibration"):
+                command = orbbec_command("pdse.runtime.capture") + [
+                    "--output", str(partial), "--preview", str(state["preview"]),
+                    "--color", options.get("color", "720p"), "--depth", options.get("depth", "NFOV_UNBINNED"),
+                    "--fps", str(options.get("fps", 15))]
                 if info["kind"] == "calibration":
-                    command = ["sh", str(wrapper), sys.executable, "-m", "pdse.runtime.calibration",
-                               "--snapshot", str(state["snapshot"]), "--command", str(state["command"]),
-                               "--results", str(library.root / "calibrations"), "--session-id", info["id"], "--duration", "600"]
+                    command = orbbec_command("pdse.runtime.calibration") + [
+                        "--snapshot", str(state["snapshot"]), "--command", str(state["command"]),
+                        "--results", str(library.root / "calibrations"), "--session-id", info["id"], "--duration", "600"]
                 elif info["kind"] == "photo":
                     command += ["--photo", "--delay", str(options["delay"]), "--count", str(info["photo_count"])]
                 else:
@@ -350,7 +423,7 @@ class JobManager:
             elif info["kind"] == "skeleton":
                 staging = Path(mkdtemp(dir=library.folder(".jobs"), prefix=info["id"] + ".skeleton-"))
                 state["skeleton_staging"] = staging
-                submodule = Path(package_root).parent / "third_party" / "SKEL"
+                submodule = SOURCE_ROOT.parent / "third_party" / "SKEL"
                 environment["PYTHONPATH"] += os.pathsep + str(submodule)
                 command = [sys.executable, "-B", "-m", "pdse.runtime.skeleton", str(source),
                            "--frame-id", str(info["frame_id"]), "--body-id", str(info["body_id"]),
@@ -397,6 +470,10 @@ class JobManager:
                 code = process.wait()
                 self._read_calibration(state)
                 self._read_analysis(state)
+            if "rig" in state:
+                errors = self._tail(log_path).strip().splitlines() if code else []
+                state["rig"].finish(info, state["event"], self.lock, code, errors[-1][-1000:] if errors else None)
+                return
             if info["kind"] == "skeleton":
                 self._finish_skeleton(state, code, log_path)
                 return
@@ -438,7 +515,6 @@ class JobManager:
                     if destination.exists():
                         raise FileExistsError(destination)
                     captured.rename(destination)
-                    destination.chmod(0o755)
                     with self.lock:
                         state["last_photo"] = destination
                         info["captures_read"] = index
@@ -463,6 +539,7 @@ class JobManager:
                             break
                     if frame is None or frame.depth is None or frame.infrared is None:
                         raise ValueError("Recording has no usable depth/IR capture in its first 150 captures")
+                partial.chmod(OUTPUT_FILE_MODE)
                 os.link(partial, output)
                 partial.unlink()
             elif code != 0:
@@ -487,8 +564,6 @@ class JobManager:
                     info["captures_read"] = result["summary"]["captures_read"]
                     info["masks_path"] = str(state["masks_output"])
                     info["masks_status"] = masks_index["summary"]["status"]
-            if info["kind"] != "photo":
-                output.chmod(0o644)
             with self.lock:
                 info["status"] = "completed"
                 if info["kind"] != "photo":
@@ -498,7 +573,7 @@ class JobManager:
                 info["status"] = "cancelled"
         except Exception as error:
             with self.lock:
-                if info["kind"] == "skeleton" and state["event"].is_set():
+                if ("rig" in state or info["kind"] == "skeleton") and state["event"].is_set():
                     info["status"] = "cancelled"
                 else:
                     info.update(status="failed", error=str(error))
@@ -529,6 +604,8 @@ class JobManager:
                 state["snapshot"].with_suffix(".json.tmp").unlink(missing_ok=True)
                 state["command"].unlink(missing_ok=True)
                 state["command"].with_suffix(".json.tmp").unlink(missing_ok=True)
+            if "rig" in state:
+                state["rig"].cleanup(state["preview"])
             if info["kind"] == "skeleton":
                 if state.get("skeleton_staging"):
                     shutil.rmtree(state["skeleton_staging"], ignore_errors=True)

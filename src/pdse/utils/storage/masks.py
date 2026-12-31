@@ -7,6 +7,7 @@ import tempfile
 import uuid
 import zlib
 
+from pdse.utils.storage.permissions import OUTPUT_DIR_MODE, OUTPUT_FILE_MODE, create_output_directory
 from pdse.utils.storage.results import ResultWriter
 
 
@@ -37,10 +38,10 @@ class MasksWriter:
     def __enter__(self):
         if self.directory.exists():
             raise FileExistsError("Masks output exists: {}".format(self.directory))
-        self.directory.parent.mkdir(parents=True, exist_ok=True)
+        create_output_directory(self.directory.parent, parents=True, exist_ok=True)
         self._stage = Path(tempfile.mkdtemp(prefix=".masks-", dir=self.directory.parent))
         try:
-            (self._stage / "frames").mkdir()
+            create_output_directory(self._stage / "frames")
             self._index = ResultWriter(self._stage / "index.json", self.metadata)
             self._index.__enter__()
         except BaseException:
@@ -86,7 +87,7 @@ class MasksWriter:
             path = self._stage / relative
             with path.open("xb") as stream:
                 stream.write(encoded)
-            path.chmod(0o644)
+            path.chmod(OUTPUT_FILE_MODE)
             entry.update(mask_status="available", mask={
                 "file": relative, "width": image.width, "height": image.height,
                 "stride_bytes": image.stride_bytes, "timestamp_usec": image.timestamp_usec,
@@ -106,8 +107,6 @@ class MasksWriter:
         self.status = "partial" if self._unavailable else "completed"
         self._index.commit({**summary, "status": self.status, "frames_with_masks": self._available,
                             "missing_depth_frames": self._missing_depth, "unavailable_masks": self._unavailable})
-        (self._stage / "index.json").chmod(0o644)
-        self._stage.chmod(0o755)
         self._prepared = True
 
     def publish(self):
@@ -115,6 +114,7 @@ class MasksWriter:
             raise RuntimeError("Masks output has not been prepared")
         if self.directory.exists():
             raise FileExistsError("Masks output exists: {}".format(self.directory))
+        self._stage.chmod(OUTPUT_DIR_MODE)
         self._stage.rename(self.directory)
         self._stage = None
         return self.directory

@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers RGBD acquisition, offline keypoints and masks, IMU-assisted floor calibration, single-photo back-surface analysis, single-frame SKEL fitting and posture measurements, and the optional FastAPI service.
+This document covers single and dual-camera RGBD acquisition, inter-camera calibration, offline keypoints and masks, IMU-assisted floor calibration, single-photo back-surface analysis, single-frame SKEL fitting and posture measurements, and the optional FastAPI service.
 
 ## Current Source Layout
 
@@ -26,6 +26,7 @@ src/pdse/
 │   ├── preview.py                 # Matched JPEG from a saved photo or MKV
 │   └── cameras/
 │       ├── config.py              # Camera/capture validation
+│       ├── rig.py                 # Bounded wired timestamp pairing
 │       ├── factory.py             # Explicit camera creation
 │       └── femto_bolt.py           # Acquisition, recording, IMU and points
 ├── inference/keypoints/rgbd/
@@ -39,6 +40,7 @@ src/pdse/
 │   ├── back_contours.py           # Height/depth sections and profiles
 │   └── spinal_surface.py          # Surface-evidence candidates and estimated path
 ├── pipeline/
+│   ├── rig.py                    # Extrinsic calibration and independent overlap checks
 │   ├── keypoints_to_skeleton.py   # Select one observation, fit and publish
 │   ├── skel_shape_optimization.py # Bounded shape estimation from segment lengths
 │   ├── skel_pose_initialization.py # Torso alignment and limb inverse kinematics
@@ -47,6 +49,13 @@ src/pdse/
 ├── runtime/
 │   ├── offline.py                 # Photo/MKV -> one prediction -> JSON and masks
 │   ├── jobs.py                    # Serialized tasks, processes and job events
+│   ├── workers.py                 # Shared environment and Orbbec worker commands
+│   ├── camera_discovery.py        # Isolated Orbbec SDK enumeration and serial numbers
+│   ├── rig_jobs.py               # Rig command dispatch and staging lifecycle
+│   ├── rig_capture.py            # Orbbec preview session and paired acquisition worker
+│   ├── rig_preview.py            # Bounded RGB and aligned live point-cloud snapshots
+│   ├── rig_analysis.py           # Offline Microsoft SDK geometry worker
+│   ├── rig_level.py              # Optional Orbbec measurement from the master camera
 │   ├── capture.py                 # Recording/photography and shared RGB preview
 │   ├── calibration.py             # Exclusive live IMU/depth calibration worker
 │   ├── skeleton.py                # Fit worker, result summary and error reporting
@@ -60,9 +69,12 @@ src/pdse/
 │   │   ├── sensor.py              # Camera/recording/IMU/point SDK calls
 │   │   ├── playback.py            # Recording SDK ownership
 │   │   ├── body_tracking.py       # Tracker ownership
-│   │   ├── geometry.py            # Offline depth projection context
+│   │   ├── geometry.py            # Offline depth projection and color camera geometry
 │   │   └── native/bridge.cpp      # C++ SDK boundary
 │   ├── geometry/
+│   │   ├── rig_calibration.py     # ChArUco correspondence and stereo solve
+│   │   ├── rig_level.py           # Master identity and level validation
+│   │   ├── rig_overlap.py         # Bidirectional cloud agreement
 │   │   ├── floor.py               # Python boundary for the native floor solver
 │   │   ├── transforms.py          # Floor frames, SKEL conversions and Kabsch rotation
 │   │   ├── skel_landmarks.py      # Virtual landmarks and angular residuals
@@ -73,10 +85,14 @@ src/pdse/
 │   │       ├── floor.hpp          # SDK-independent floor estimation
 │   │       └── solve.cpp          # Solver JSON boundary
 │   ├── processing/
+│   │   ├── rig_timing.py          # Shared live and saved RGBD timing checks
 │   │   ├── k4abt_skel.py          # Joint centers, directions and SDK orientation checks
 │   │   └── skel_pose_parameters.py # Pose support, limits and prior weights
 │   └── storage/
+│       ├── permissions.py        # Output modes and creation of host-readable directories
 │       ├── results.py            # Keypoint JSON publication
+│       ├── rig_pairs.py          # Atomic paired photos and sync metadata
+│       ├── rigs.py               # Versioned capture, calibration and overlap repository
 │       ├── photos.py             # Complete photo groups
 │       ├── masks.py              # Lossless mask writer
 │       ├── mask_resources.py     # Mask validation/transfer/deletion
@@ -89,6 +105,7 @@ src/pdse/
 │   ├── main.py                   # Public offline, skeleton and serve commands
 │   └── skeleton.py               # Shared skeleton command and worker arguments
 └── api/
+    ├── rigs.py                   # Dual-camera API router and printable PDF
     ├── app.py                    # HTTP routes and protocol handling
     └── schemas.py                # Request validation
 ```
@@ -131,6 +148,68 @@ Frame types retain acquisition timestamps and identifiers. Results separately re
 
 RGB input may omit depth and depth calibration. RGBD input must preserve stream correspondence, timestamps, depth units, alignment status, and the calibration required by downstream operations. Camera factories do not manage analysis queues or inference threads.
 
+### Dual-camera workflow
+
+`api/rigs.py` registers the rig router on the existing application. It shares the allowed-root resolver and the serialized job manager. The API accepts run IDs scoped to the selected resource directory. The sequence name is a display label only.
+
+| Relative to `/api/v1` | Purpose |
+| --- | --- |
+| `GET /rigs/devices` | While idle, list connected cameras in SDK order with their indices and serial numbers |
+| `POST /jobs/rig-preview` | Open both cameras with shared modes and sync settings. Resolve compatible extrinsics automatically or use an explicit `calibration_id` |
+| `GET /jobs/{id}/rig-preview?include_rgb=true` | Read both RGB images, timing and any aligned points from one snapshot. A running job waiting for a fresh snapshot returns 204. A stopped or unknown job returns 404 |
+| `GET /jobs/{id}/rig-preview` | Read the preview metadata and any aligned points without requesting RGB. This form retains the 404 response for missing or stale snapshots |
+| `POST /jobs/{id}/rig-capture` | Start one sequence on the open cameras with `name`, `count` and `delay`, retaining the job ID |
+| `POST /jobs/rig-capture` | Start a wired RGBD interval sequence directly with settings from `RigCaptureRequest`. Including `calibration_id` returns HTTP 422 |
+| `GET /jobs/{id}/preview?camera=a` or `b` | Read a recent live RGB JPEG without reopening a camera |
+| `GET /rigs` | Discover capture, calibration and overlap manifests newest first |
+| `GET /rigs/captures/{id}/pairs/{index}/preview?camera=a` or `b` | Validate a one-based saved pair and read the selected JPEG |
+| `GET /rigs/board.pdf` | Serve [the A4 target](../../tools/charuco-7x5-35mm.pdf) generated by `tools/print_rig_board.py` from the detector's board definition |
+| `POST /jobs/rig-calibration` | Solve a board sequence with `capture_id` and measured `square_mm`. Optional `master_index` requests leveling |
+| `GET /rigs/calibrations/{id}` | Download depth B to depth A rotation, translation in mm, source identities and diagnostics |
+| `POST /jobs/rig-overlap` | Verify a fixed transform with `capture_id`, `pair_index` and `calibration_id` |
+| `GET /rigs/overlaps/{id}` | Fetch the metrics and both colored point sets for inspection in depth A coordinates |
+
+`JobManager` shares one scan across concurrent discovery requests and prevents camera capture during a scan. `runtime/camera_discovery.py` runs in the isolated Orbbec environment with a 15-second timeout. The `pdse_camera_devices` function in `pdse_k4a` uses the same SDK enumeration order as the capture worker. Each handle opens briefly to read a serial number, then closes without starting streams. USB device order in Linux sysfs can differ from SDK order. A two-camera response from `GET /api/v1/rigs/devices` looks like this.
+
+```json
+{
+  "devices": [
+    {"index": 0, "serial_number": "EXAMPLE-A"},
+    {"index": 1, "serial_number": "EXAMPLE-B"}
+  ]
+}
+```
+
+Preview and direct capture require distinct `master_index` and `subordinate_index` values. Send `master_serial` and `subordinate_serial` together with distinct serial numbers or omit both fields. VisualPanel sends both so the worker can verify the actual cameras at open time. If a USB change puts a different camera at a selected index, startup fails. Rescan while idle and retry with the current index for each serial number.
+
+`runtime/rig_jobs.py` implements the command pattern. Each operation builds its worker arguments and validates results. The shared lifecycle stages work in a private directory, publishes through `RigRepository` under the cancellation lock, then clears previews and staging. Cancellation discards a derived result. A stopped or interrupted camera sequence retains already completed pairs. A completed pair has two ordinary photo folders and one manifest, renamed together after checksum verification. The immutable collection directories under `rigs/` are excluded from generic resource operations. The one-job rule and existing progress, SSE and stop endpoints also apply to these commands.
+
+`runtime/rig_capture.py` opens the subordinate before the master through the existing camera factory. Each adapter owns an independent SDK handle. Both use the isolated Orbbec wrapper, matching image modes and manual exposure. A preview-only session lasts up to 600 seconds and publishes no sequence. A single atomic command changes it to capture in the same process. Capture starts with fresh frames. The matcher holds at most one pending frame per side. When the corrected depth gap is at least half a frame but less than one second, preview tries one more frame from the lagging camera before displaying the result. Each displayed candidate consumes both frames, including unsynchronized RGB previews. During capture it drops the older frame on a depth timestamp mismatch and times out after ten seconds without a match. A saved pair requires complete RGB, depth and IR, increasing depth times and synchronized colors.
+
+Board capture runs independently of prior extrinsics, whether started directly or from preview. New capture manifests and `pair.json` files omit the top-level `calibration_id`. Readers ignore that legacy field without looking up or validating a previous extrinsic calibration. They still check the factory calibration IDs in `calibration_a` and `calibration_b` against each pair’s `a.calibration_id` and `b.calibration_id`. `GET /rigs` omits the legacy field from older capture entries and leaves the files unchanged.
+
+Each accepted calibration has its own `rigs/calibrations/<id>/manifest.json`. Its `capture_id` identifies the source board sequence. Live preview defaults to the most recent valid extrinsics matching both serial numbers and factory calibration IDs in A/B order. Overlap verification remains API-only and requires the `calibration_id` of the transform under test.
+
+VisualPanel enables **Capture RGBD pairs** on a live synchronized preview matching the selected cameras. It posts the schedule to `/jobs/{id}/rig-capture` and keeps the same session. Navigating away stops a preview owned by that page and leaves an accepted capture running. **Stop camera** preserves completed pairs. **Extrinsic calibration** lists saved sequences from `GET /rigs` and submits `capture_id` and `square_mm` to `POST /jobs/rig-calibration` while idle. The user can track progress, cancel or download the saved result from `GET /rigs/calibrations/{id}`.
+
+VisualPanel requests a new preview with the previous settings after a calibration submitted by the current page succeeds. It waits for a fresh device scan and verifies both selected serial numbers against the board sequence in A/B order. The cameras stay off on history selection, navigation, failure, cancellation or a serial mismatch. **Start camera** remains available for manual use.
+
+`runtime/rig_preview.py` publishes temporary JPEGs and an atomic JSON snapshot at up to 5 Hz. VisualPanel requests `include_rgb=true` to receive the base64 JPEGs `rgb_a` and `rgb_b` from the same snapshot as their timing data. For each stream, the signed skew is B’s device timestamp minus A’s timestamp minus `offset_us`. The fields `depth_skew_us` and `color_skew_us` remain available for unmatched frames with `synchronized=false` and `skew_us=null`. Pairing requires both absolute skews within `tolerance_us` and RGB and depth timestamps less than half a frame apart on each camera.
+
+For **Calibrate sequence**, VisualPanel includes the current `master_index` when the selected master serial matches the sequence’s `serial_a`. After solving the extrinsics, `runtime/rig_analysis.py` requests a separate Orbbec worker to verify the master identity and collect about ten seconds of IMU and depth samples from A for the single-camera `FloorSolver`. Omitting the index keeps the entire job offline. A failed level measurement does not block publication of valid extrinsics.
+
+Only the new calibration manifest stores a valid `level`. The source sequence and single-camera floor history remain unchanged. An existing sequence can be recalibrated while the mounts remain fixed. Preview startup reads the optional `level` from the selected extrinsics without opening a leveling session.
+
+The preview keeps both point sets in A’s depth coordinates. VisualPanel applies one display rotation with +Y down to both clouds. `floor` supplies the measured grid and `gravity` supplies orientation without floor height. Without a valid level, VisualPanel indicates that the clouds remain in camera A coordinates. Leveling leaves the RGBD data and extrinsic transform unchanged.
+
+Live cloud projection requires valid depth data from both cameras, a synchronized pair and extrinsics matching both serial numbers and factory calibration IDs in order. Two depth projectors sample at most 4,000 display points each, with B transformed to A in millimeters. VisualPanel keeps **Point cloud preview** below **RGB preview**. Missing or stale alignment data leaves a placeholder in the point-cloud panel. Both RGB feeds remain visible when the worker reports an alignment or projection failure. Preview sampling leaves saved images and offline metrics unchanged.
+
+`pipeline/rig.py` accepts a calibration strategy, a lens reader, a depth projector and a point-distance function as applicable. The extrinsic solve and overlap checks use Microsoft SDK geometry with the stored raw calibration and camera modes. Only the optional Orbbec leveling worker opens a live camera during calibration. `ChArUcoCalibrator` intersects corner IDs, checks coverage and duplicate poses, and fits color B to color A using fixed intrinsics. Each view needs at least eight common corners spanning three rows and columns. It removes the worst pair when either view exceeds 2 px RMS and refits. At least five pairs and overall RMS at most 1.5 px are required. These thresholds are implementation choices for rejecting suspect observations.
+
+With column vectors, let `C_A` and `C_B` map each depth camera to its color camera and let `S` map color B to color A. The saved depth transform is `inverse(C_A) @ S @ C_B`. The solver projects small factory rotation scale errors onto proper rotations and records the correction. It rejects reflections and singular-value deviations above 1%. An incorrect print size or moved camera can still yield plausible pixel residuals.
+
+`evaluate_overlap` receives two organized XYZ16 buffers with row strides. A fixed transform places the full valid cloud B in A. Two exact nearest-neighbor queries contribute equal weight per view, including single-view surfaces. Only the preview is sampled to at most 50,000 points per camera. The comparison includes no fitting, floor rotation or body tracking. Exposure skew, reprojection error in pixels and 3D agreement in mm measure separate properties.
+
 ### Inference
 
 `inference/keypoints/rgbd/k4abt.py` exposes the 32 joints estimated by the Azure Kinect Body Tracking SDK (K4ABT).
@@ -171,7 +250,7 @@ Before/after position errors use the same active pairs, comparing the initialize
 
 If the four stages increase weighted position RMSE, the solver restores the initial constrained joint centers and records `initial_joint_positions_retained`. It can keep the optimized head twist, wrist and foot rotations when together they reduce weighted angular error without moving those centers. Bending and extension move the SKEL head center, so the fallback restores both angles when the head position is constrained. The pipeline rejects a result whose weighted position RMSE still exceeds the initial value after fallback. A completed fit can reach an iteration or evaluation limit. Stage termination reasons and warnings are retained. Small residuals indicate agreement with the SDK and cannot establish anatomical accuracy.
 
-`runtime/jobs.py` serializes recording, photography, inference, calibration, surface-analysis, and skeleton jobs. Acquisition/calibration workers run in an isolated Orbbec process. K4ABT inference and offline surface projection use Microsoft SDK processes. SKEL fitting runs in a separate Python worker with `third_party/SKEL` on its import path. Calibration keeps acquisition responsive while a geometry thread fits immutable windows. Real-time human analysis scheduling, bounded inference queues, frame policies, and latency reporting remain planned and must reuse applicable workflows when introduced.
+`runtime/jobs.py` serializes recording, photography, inference, calibration, surface-analysis, and skeleton jobs. Acquisition and live floor calibration run in isolated Orbbec processes. Offline extrinsic calibration and overlap checks use Microsoft SDK geometry. K4ABT inference and offline surface projection use Microsoft SDK processes. SKEL fitting runs in a separate Python worker with `third_party/SKEL` on its import path. Calibration keeps acquisition responsive while a geometry thread fits immutable windows. Real-time human analysis scheduling, bounded inference queues, frame policies, and latency reporting remain planned and must reuse applicable workflows when introduced.
 
 Tracking, filtering, and historical state belong to an analysis instance or session, not global variables. Session changes and discontinuities trigger the appropriate state reset. Real-time results preserve frame association and never substitute stale results for the current frame.
 
@@ -226,13 +305,15 @@ The API manages external calls and delegates task and session execution to `runt
 
 ## Current Implementation Scope
 
-The CLI and FastAPI both support RGBD photo and MKV inference with masks. Both can fit SKEL to one saved observation. FastAPI also exposes camera recording, interval photography, live and saved RGB previews, IMU-assisted floor calibration and four-stage single-photo surface analysis. The service manages resources and reports serialized task updates through SSE.
+The CLI and FastAPI both support RGBD photo and MKV inference with masks. Both can fit SKEL to one saved observation. FastAPI also exposes camera recording, interval photography, dual-camera capture, extrinsics, overlap validation, live and saved RGB previews, live aligned point clouds, IMU-assisted floor calibration and four-stage single-photo surface analysis. The service manages resources and reports serialized task updates through SSE.
 
 Single-frame posture measurements are available through Python and FastAPI. RGB-only inference, real-time analysis, video surface fusion, multi-frame fitting and motion metrics remain planned.
 
 ## Implemented VisualPanel boundary
 
-The optional `api/app.py` and `api/schemas.py` expose file listing/inspection/read/upload/deletion and serialized jobs. `utils/storage/library.py` creates `json`, `videos`, `photos`, `masks`, `calibrations`, `analyses`, `skeletons` and private `.jobs` directories without moving existing files, validates allowed filesystem roots, and performs exact-file operations without storing any browser hiding/reference metadata.
+The optional `api/app.py` and `api/schemas.py` expose file listing/inspection/read/upload/deletion and serialized jobs. `utils/storage/library.py` creates `json`, `videos`, `photos`, `masks`, `calibrations`, `analyses`, `skeletons`, `rigs` and private `.jobs` directories without moving existing files, validates allowed filesystem roots, and performs exact-file operations without storing any browser hiding/reference metadata.
+
+Published resources under `outputs/` use mode `0755` for directories and `0644` for regular files. These modes let host users with access to the parent path read results across the Docker bind mount. Only the owner has write permission. The publication rules exclude the private `.jobs/` directory and its logs, staging data and previews.
 
 `GET /api/v1/resources/rgb/preview` uses the saved capture reader above. Each app instance allows two concurrent MKV previews and returns HTTP 429 when both slots are busy. Previewing requires the source capture. Fitting and reading saved fits work without it.
 

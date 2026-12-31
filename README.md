@@ -5,6 +5,7 @@ An independent RGBD analysis core, CLI, and FastAPI service for [3D-VisualPanel]
 ## Current Capabilities
 
 - Femto Bolt RGBD recording and interval photography with a shared RGB preview.
+- [Dual-camera capture and calibration](#dual-camera-capture-and-calibration) for two wired Femto Bolts on one host, including live RGB and aligned point-cloud previews, synchronized RGBD photo pairs, a printable ChArUco target, extrinsics and point-cloud overlap checks.
 - Offline K4ABT CPU/CUDA inference on compatible MKV recordings and complete RGBD photo folders, producing keypoint JSON and separate lossless body masks.
 - IMU-assisted floor calibration with saved camera-pose references.
 - Single-photo back-surface analysis: calibrated point clouds, surface contours, and an estimated spinal surface line.
@@ -12,7 +13,7 @@ An independent RGBD analysis core, CLI, and FastAPI service for [3D-VisualPanel]
 - Single-frame [SKEL fitting](#single-frame-skel-fitting) from saved K4ABT keypoints in the CLI and VisualPanel, with automatic shape estimation, pose fitting, diagnostics and both skeleton and skin meshes.
 - [Standing posture measurements](#standing-posture-measurements) from one fitted skeleton in Python or over HTTP.
 
-Camera acquisition and K4ABT inference have been verified with a physical Femto Bolt in the SDK container. Pure RGB inference, real-time human pose analysis, video surface fusion, posture classification and motion metrics remain planned. See the [functional design](docs/design/features.md) for scope and limitations.
+Single-camera acquisition and K4ABT inference have been verified with a physical Femto Bolt in the SDK container. Live RGB preview and timestamp pairing have been exercised on two wired Femto Bolts. Board calibration and overlap metrics still need physical validation. Pure RGB inference, real-time human pose analysis, video surface fusion, posture classification and motion metrics remain planned. See the [functional design](docs/design/features.md) for scope and limitations.
 
 ## Requirements
 
@@ -54,7 +55,7 @@ sudo docker build \
   .
 ```
 
-The image includes the SDKs, isolated Orbbec runtime, native build tools, Python/API dependencies, CUDA PyTorch, NumPy and SciPy. Its Python search path includes `src` and `third_party/SKEL` under `/workspace/3D-PDSE`. The single project mount provides both source trees at runtime. The image build checks the CUDA version of PyTorch. The next step checks access to the GPU.
+The image includes the SDKs, isolated Orbbec runtime, native build tools, Python/API dependencies, CUDA PyTorch, NumPy, SciPy and headless OpenCV with ChArUco support. Its Python search path includes `src` and `third_party/SKEL` under `/workspace/3D-PDSE`. The single project mount provides both source trees at runtime. The image build checks the CUDA version of PyTorch. The next step checks access to the GPU.
 
 ### 3. Verify GPU access and the SKEL import
 
@@ -104,7 +105,7 @@ Inside the container:
 cd /workspace/3D-PDSE
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j2
-python3 -m pip install -e '.[api]'
+python3 -m pip install -e '.[api,rig]'
 ```
 
 This builds `build/lib/libpdse_k4a.so` and `build/lib/libpdse_geometry.so` and installs the `pdse` command. For an existing build directory, reuse its CMake generator. Rebuild after native-source changes; source changes do not require rebuilding the SDK image.
@@ -282,6 +283,93 @@ Use VisualPanel **RGBD recording** for video, or enable **Photo mode** for inter
 
 See the [VisualPanel guide](https://github.com/LtePrince/3D-VisualPanel) for acquisition controls, previews, uploads, and resource actions.
 
+### Dual-camera capture and calibration
+
+Use **Calibration → Dual camera** in VisualPanel to check frame pairing, capture a board sequence, estimate camera extrinsics and inspect the aligned point clouds alongside both RGB feeds. Quantitative point-cloud overlap checks are available through the PDSE API. The workflow runs independently of the single-camera floor session, K4ABT and SKEL. Dedicated dual-camera capture of people, dual MKV recording and multi-view body fitting remain future work.
+
+#### Update an existing container
+
+Reuse the development container with the repository and USB bus mounted. Leveling during extrinsic calibration uses the same geometry library as single-camera floor calibration. If `.[api,rig]` is already installed, stop the API, build the native libraries and restart the service in the container.
+
+```bash
+cd /workspace/3D-PDSE
+cmake --build build --target pdse_k4a pdse_geometry
+pdse serve --host 0.0.0.0 --port 8000
+```
+
+For an older container missing the rig dependencies, run `python3 -m pip install -e '.[api,rig]'` in the project directory before rebuilding. The Dockerfile includes OpenCV for fresh builds. For a new build directory follow [step 5](#5-build-and-install-the-project) first. Leave the service in its standard environment. The discovery and capture workers select the isolated Orbbec environment themselves.
+
+To check discovery from the host while the cameras are idle, run `curl http://localhost:8000/api/v1/rigs/devices`. The response lists each camera’s SDK index and serial number. The scan opens the devices briefly without starting their streams.
+
+For board calibration, you can also check the OpenCV detector and native color geometry support inside the container.
+
+```bash
+python3 -c 'import cv2; from pdse.utils.adapters.k4a._native import NativeLibrary; assert hasattr(cv2.aruco, "CharucoDetector"); assert NativeLibrary().lib.pdse_color_geometry; print(cv2.__version__)'
+```
+
+#### Preview and check frame pairing
+
+1. Fix both cameras on stable mounts and connect both USB 3 links to the same host. Follow the [Femto Bolt wired synchronization guide](https://doc.orbbec.com/documentation/Orbbec%20Femto%20Bolt%20Documentation/Synchronize%20Multiple%20Femto%20Bolt%20Devices) for the sync hub and cables. Use separate USB controllers if bandwidth is limited.
+2. Open **Calibration → Dual camera** to scan for cameras. The master (A) and subordinate (B) dropdowns above **Start camera** show the SDK index and serial number. The page preselects the first two distinct devices. Check them against the wiring and use **Swap roles** if reversed. Each dropdown disables the other role’s camera. Starting requires two distinct devices.
+   The top right of **RGB preview** shows VisualPanel’s fixed 1080p color resolution, `NFOV_UNBINNED` depth mode, 15 FPS and ±1000 µs skew tolerance even before startup. **Camera and sync settings** lets you adjust only **Exposure** (default 8,000 µs) and **B delay** (default 160 µs).
+3. Select **Start camera** and allow several seconds for both streams to start. Check the two RGB views and pairing status. For both depth and color, the signed skew is B’s device timestamp minus A’s device timestamp minus the B delay, in µs. Both RGB feeds can appear while synchronization is pending. If pairing fails, check the roles, sync cables and B delay. Read the job log in `outputs/.jobs/` from the container shell.
+4. **Point cloud preview** stays below **RGB preview**. Live points appear automatically once PDSE has matching extrinsics and valid synchronized depth data from both cameras. Keep the preview running for board capture or select **Stop camera** to release both devices. Leaving this view stops a preview opened there. Preview alone saves no sequence and ends after ten minutes.
+
+The page scans again after preview stops. If you change USB connections while idle, select **Rescan cameras**. Roles follow the serial numbers of connected devices even when their SDK indices change.
+
+If the job log reports `UVC_ERROR_NO_MEM`, stop the preview and check the Linux **host** USB buffer limit. For a low limit such as 16 MB, [Orbbec’s multi-camera FAQ](https://github.com/orbbec/OrbbecSDK_v2/blob/main/docs/FAQ.md) recommends trying 128 MB. Run these commands on the host outside Docker, then restart the preview. The change lasts until the next host reboot.
+
+```bash
+cat /sys/module/usbcore/parameters/usbfs_memory_mb
+echo 128 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
+```
+
+#### Leveling during extrinsic calibration
+
+**Calibrate sequence** also measures level when the selected master A matches the board sequence’s master serial number. Keep A fixed with a broad patch of floor visible for about 10 seconds while PDSE samples its IMU and depth data. If the mounts have stayed fixed, you can reuse a saved board sequence.
+
+PDSE saves a valid `level` only in the new extrinsic calibration result. The board sequence and single-camera floor history stay unchanged. **Start camera** uses the latest matching extrinsics and any level saved with them. Opening the cameras takes no new level measurement.
+
+- `floor` levels both clouds with +Y down and draws the measured floor grid.
+- `gravity` uses the IMU to correct tilt without a floor height or grid.
+- If leveling is unavailable, the preview indicates that the clouds remain in camera A coordinates. Extrinsic calibration can still succeed.
+
+Leveling affects only the display. Both point sets remain in camera A coordinates. The initial view and **Reset view** use **Front**.
+
+#### Capture and calibrate in VisualPanel
+
+1. In **Board capture**, download **ChArUco PDF** and print the 7 × 5 target on A4 landscape at actual size. Mount it flat and measure the printed square size. Keep both cameras fixed.
+2. Set **Sequence name** (default `dual`), **Pair count** (5–40, default 12) and **Interval / s** (default 2). When the selected cameras show **PAIRED**, select **Capture RGBD pairs**. Hold the board still in both views for each shot and vary its tilt, distance and position between shots.
+3. Capture uses the same open cameras and continues if you navigate away. **Stop camera** ends it early and preserves completed pairs. At least five usable pairs are required for calibration.
+4. Once idle, select the saved **Board sequence** under **Extrinsic calibration**. Enter the actual **Measured square / mm** (default 35), then select **Calibrate sequence**. You can follow progress or cancel. Review the reprojection RMS in pixels, baseline in mm and used and rejected pair counts. Download the saved calibration via **Extrinsics JSON**.
+5. After a calibration submitted on this page succeeds, VisualPanel rescans the cameras. Preview starts automatically with the previous settings if the selected serial numbers match the board sequence in A/B order. The cameras stay off if the pair differs, calibration fails or is cancelled, or you leave the page. Browsing history alone never starts preview. Use **Start camera** for manual startup.
+6. PDSE loads the newest matching calibration. Inspect the live clouds while both RGB feeds remain visible. The legend identifies **A · Master** and **B · Subordinate**. **Live clouds** filters the points to **A and B**, **A only** or **B only**. Orbit the view, choose a preset or select **Reset view**. Recalibrate after moving either camera.
+
+#### Capture a board sequence through the API
+
+The API serves the existing [ChArUco PDF](tools/charuco-7x5-35mm.pdf). To regenerate it from the detector's board definition, run `PYTHONPATH=src python3 tools/print_rig_board.py` from the repository root with the `rig` dependencies and ReportLab installed. The script writes the PDF beside itself. Only regeneration needs ReportLab.
+
+The following routes use the `/api/v1` prefix. The [interactive API docs](http://localhost:8000/docs) list request fields. Rig jobs share one job slot. Check `GET /jobs/{id}` for completion and `GET /rigs` for saved IDs.
+
+While idle, choose two distinct devices from `GET /rigs/devices`. For `POST /jobs/rig-preview` or `POST /jobs/rig-capture`, send `master_index` and `subordinate_index` with the matching `master_serial` and `subordinate_serial`. The worker checks the serials when opening the cameras. Index-only requests remain supported. Both routes still accept supported values for `color`, `depth`, `fps` and `tolerance_us` independently of VisualPanel’s fixed settings.
+
+`POST /jobs/rig-preview` optionally accepts a specific `calibration_id` for live display. Omit this field from `POST /jobs/rig-capture`. Including it in a direct capture request returns HTTP 422.
+
+1. Print the [ChArUco target](tools/charuco-7x5-35mm.pdf) on A4 landscape at actual size. Keep the white border and mount it flat. The 7 × 5 grid spans 245 × 175 mm. Measure the printed square pitch across several squares, dividing by their count. Retain the same proportions if printing larger.
+2. From idle, use `POST /jobs/rig-capture` with the camera settings and schedule. Alternatively, use `POST /jobs/{id}/rig-capture` with `name`, `count` and `delay` to start a sequence on the open preview cameras. The default schedule saves 12 pairs at two-second intervals after warm-up.
+3. Acquire 5–40 distinct poses visible to both cameras. Keep the board still at each exposure and vary its tilt, distance and position across the common field of view. Provide enough light for sharp marker edges. PDSE saves only complete synchronized pairs and retains completed pairs if capture stops early.
+
+#### Estimate and check extrinsics through the API
+
+1. Submit the sequence’s `capture_id` and measured `square_mm` to `POST /jobs/rig-calibration`. Include the current `master_index` for the recorded master serial number to request leveling. Omit it for offline extrinsic calibration. At least five distinct views must survive corner matching and rejection. Fetch the result from `GET /rigs/calibrations/{id}`. Inspect rejected pairs, RMS in pixels and baseline in mm. Check the baseline against the physical camera spacing. An incorrect printed scale can produce a low pixel RMS.
+2. Each successful calibration creates `outputs/rigs/calibrations/<id>/manifest.json` and preserves earlier files. The calibration result identifies its source board sequence through `capture_id`. Live preview uses the newest valid extrinsics matching both serial numbers and factory calibration IDs in A/B order. Recalibrate after moving either camera.
+3. Leave the cameras fixed and capture a separate scene with depth variation in the shared field of view. Submit its `capture_id`, one-based `pair_index` and a compatible `calibration_id` to `POST /jobs/rig-overlap`. The transform uses column vectors, `p_A_mm = rotation @ p_B_mm + translation_mm`, in the original depth camera coordinates.
+4. Fetch the metrics and point sets from `GET /rigs/overlaps/{id}`. The median, P95 and fraction within 20 mm use nearest neighbors in both directions and weight each camera equally. They include occlusions and surfaces visible to only one camera. Only preview points are sampled. There is no ICP correction, automatic pass threshold or inferred anatomical accuracy.
+
+Each saved run has a directory in `outputs/rigs/{captures,calibrations,overlaps}/<id>/`. Its `manifest.json` survives restart. A capture stores `0001/pair.json` and two ordinary RGBD photo folders `0001/a/` and `0001/b/` for the first pair. Raw images remain unchanged. The overlap run also stores `cloud.json`.
+
+Board capture is independent of previous extrinsics, even when started from a live preview. New capture manifests and `pair.json` files omit the top-level `calibration_id`. PDSE ignores this legacy field, and `GET /rigs` omits it from older capture entries without rewriting saved files. Each camera’s factory calibration ID is still checked. [API and processing details](docs/impletement/architecture.md#dual-camera-workflow) cover the independent job commands and input validation.
+
 ### Photo back-surface analysis
 
 In VisualPanel **Analysis → Photo**, select an inferred, back-facing RGBD photo with matching keypoints/masks and an accepted floor reference, then select **Analyze photo**. The workflow requires one unambiguous tracked person and runs **Masks → Calibrated back point cloud → Surface contours → Estimated spinal surface line**.
@@ -299,9 +387,20 @@ outputs/
 ├── photos/        # One complete folder per RGBD photo
 ├── masks/         # Indexed, lossless body-mask groups
 ├── calibrations/  # Accepted floor references
+├── rigs/          # Synchronized sequences, camera extrinsics and overlap reports
 ├── analyses/      # Photo-analysis manifests and stage artifacts
 ├── skeletons/     # One result.json and two OBJ files per saved fit
-└── .jobs/         # Task logs and private staging/preview files
+└── .jobs/         # Private task logs, staging and preview files
+```
+
+PDSE publishes new resources under `outputs/` with directory mode `0755` and file mode `0644`. Host users who can reach the mounted directory can browse and read the results, including images. Only the owner has write permission. Keep the parent directory accessible only to people authorized to view the data. PDSE creates `outputs/.jobs/` with mode `0700` and preserves permissions on existing directories.
+
+Older SKEL fits may have owner-only permissions. To make these fits readable on the host, run the following once from the repository root inside the container that created them.
+
+```bash
+find outputs/skeletons -mindepth 1 -maxdepth 1 -type d ! -name '.*' -exec chmod 755 {} +
+find outputs/skeletons -mindepth 2 -maxdepth 2 -type f \
+  \( -name result.json -o -name skeleton.obj -o -name skin.obj \) -exec chmod 644 {} +
 ```
 
 - Paths are interpreted inside the backend container. Relative paths resolve from the PDSE repository root; `--base-dir` or `PDSE_BASE_DIR` can change it. Additional external resource roots require mounts and `--allow-root` options.
@@ -321,6 +420,7 @@ Versions are pinned in the [Dockerfile](Dockerfile):
 | Orbbec K4A Wrapper / bundled Orbbec SDK | 1.10.5 / 1.10.28 |
 | PyTorch / CUDA build | 2.4.1+cu121 / 12.1 |
 | NumPy / SciPy | 1.24.4 / 1.10.1 |
+| OpenCV contrib headless | 4.10.0.84 |
 
 Body Tracking 1.1.2 requires Sensor SDK 1.4.1. The image isolates Orbbec libraries and their C++ runtime from the Microsoft SDK environment. Use `orbbec-exec COMMAND ...` only for standalone camera tools, passing absolute file paths; offline inference and surface analysis use the Microsoft libraries. Active capture must be stopped and reopened after camera disconnection.
 
@@ -360,6 +460,12 @@ HTTP tests additionally need `httpx` and the `api` extra. SDK/camera tests are o
 PDSE_TEST_RECORDING=/workspace/3D-PDSE/outputs/videos/recording.mkv \
 PDSE_TEST_DEVICE=cuda \
 python3 -m unittest discover -s tests -p test_sdk_integration.py -v
+```
+
+With the API stopped and both cameras connected to the sync hub, this optional test uses indices 0 and 1 and stores one temporary RGBD pair. Run it from the container.
+
+```bash
+PDSE_TEST_RIG=1 orbbec-exec python3 -B -m unittest discover -s /workspace/3D-PDSE/tests -p 'test_rig_capture.py' -v
 ```
 
 Camera-test options are documented in [test_sdk_integration.py](tests/test_sdk_integration.py). Run camera and Microsoft playback tests in separate processes with their respective library environments.

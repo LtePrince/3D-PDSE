@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE, create_output_directory
+
 
 class ResultWriter:
     def __init__(self, path: Path, metadata: dict, overwrite: bool = False) -> None:
@@ -18,7 +20,7 @@ class ResultWriter:
     def __enter__(self):
         if self.path.exists() and not self.overwrite:
             raise FileExistsError("Output exists; use --overwrite to replace it: {}".format(self.path))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        create_output_directory(self.path.parent, parents=True, exist_ok=True)
         # Encode before creating a temporary file, so metadata errors leave no residue.
         prefix = json.dumps(self.metadata, allow_nan=False)
         self._file = tempfile.NamedTemporaryFile(
@@ -43,6 +45,7 @@ class ResultWriter:
         self._file.flush()
         os.fsync(self._file.fileno())
         self._file.close()
+        self._temporary.chmod(OUTPUT_FILE_MODE)
         if self.overwrite:
             os.replace(self._temporary, self.path)
         else:

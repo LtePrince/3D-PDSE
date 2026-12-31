@@ -12,12 +12,16 @@ dependencies = []
 
 [project.optional-dependencies]
 api = ["fastapi>=0.115,<0.116", "uvicorn>=0.30,<0.34", "pydantic>=2,<3"]
+rig = ["numpy>=1.22,<2", "scipy>=1.8,<2", "opencv-contrib-python-headless==4.10.0.84"]
 
 [project.scripts]
 pdse = "pdse.cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/pdse/tools" = ["tools/charuco-7x5-35mm.pdf"]
 
 [tool.setuptools.package-data]
 "pdse.utils.adapters.k4a" = ["native/*.cpp"]

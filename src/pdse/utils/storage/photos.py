@@ -8,6 +8,7 @@ import zipfile
 
 from pdse.types.calibration import Calibration
 from pdse.types.frames import Image, RGBDFrame
+from pdse.utils.storage.permissions import OUTPUT_FILE_MODE, create_output_directory
 
 
 SCHEMA = "pdse.rgbd-photo.v1"
@@ -113,7 +114,7 @@ def write_photo(path, frame, calibration):
     metadata = {"schema_version": SCHEMA, "frame_id": frame.frame_id,
                 "timestamp_usec": frame.timestamp_usec, "depth_unit": "mm", "byte_order": "little",
                 "calibration": {**calibration.to_dict(), "raw_calibration_json": calibration.raw_json}, "images": {}}
-    path.mkdir(mode=0o755)
+    create_output_directory(path)
     try:
         for kind, (filename, format_name) in _IMAGES.items():
             image = getattr(frame, kind)
@@ -122,13 +123,13 @@ def write_photo(path, frame, calibration):
             file = path / filename
             with file.open("xb") as stream:
                 stream.write(image.data)
-            file.chmod(0o644)
+            file.chmod(OUTPUT_FILE_MODE)
             metadata["images"][kind] = {**image.metadata(), "file": filename,
                                         "size_bytes": len(image.data), "sha256": hashlib.sha256(image.data).hexdigest()}
         file = path / "metadata.json"
         with file.open("x") as stream:
             json.dump(metadata, stream, indent=2)
-        file.chmod(0o644)
+        file.chmod(OUTPUT_FILE_MODE)
         read_photo(path)
     except BaseException:
         # Only remove files created in this new, privately owned directory.
@@ -167,7 +168,7 @@ def import_photo_archive(archive_path, destination):
                     raise ValueError("Invalid photo archive entry")
             if sum(member.file_size for member in members) > MAX_PHOTO_BYTES + 1024 ** 2:
                 raise ValueError("Photo archive exceeds its 65 MB data limit")
-            destination.mkdir(mode=0o755)
+            create_output_directory(destination)
             try:
                 for member, name in zip(members, names):
                     # Never extract archive paths, symlinks, permissions or unrelated files.
@@ -175,7 +176,7 @@ def import_photo_archive(archive_path, destination):
                     file = destination / name.name
                     with file.open("xb") as stream:
                         stream.write(data)
-                    file.chmod(0o644)
+                    file.chmod(OUTPUT_FILE_MODE)
                 read_photo(destination)
             except BaseException:
                 for filename in PHOTO_FILES:

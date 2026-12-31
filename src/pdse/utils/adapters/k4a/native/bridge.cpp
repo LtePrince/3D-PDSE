@@ -46,6 +46,19 @@ template <typename T, void (*Release)(T)> struct Scoped {
   Scoped &operator=(const Scoped &) = delete;
 };
 
+std::string device_serial(k4a_device_t device) {
+  size_t size = 0;
+  require(k4a_device_get_serialnum(device, nullptr, &size) ==
+              K4A_BUFFER_RESULT_TOO_SMALL && size > 1,
+          "Cannot query camera serial number");
+  std::vector<char> serial(size);
+  require(k4a_device_get_serialnum(device, serial.data(), &size) ==
+              K4A_BUFFER_RESULT_SUCCEEDED && size == serial.size() &&
+              serial.back() == '\0' && std::strlen(serial.data()) + 1 == size,
+          "Cannot read camera serial number");
+  return serial.data();
+}
+
 k4a_depth_mode_t depth_mode(const std::string &name) {
   if (name == "OFF")
     return K4A_DEPTH_MODE_OFF;
@@ -131,6 +144,9 @@ struct Source {
   k4a_device_configuration_t config = K4A_DEVICE_CONFIG_INIT_DISABLE_ALL;
   bool started = false;
   bool imu_started = false;
+  bool restore_exposure = false;
+  k4a_color_control_mode_t previous_mode = K4A_COLOR_CONTROL_MODE_AUTO;
+  int32_t previous_exposure = 0;
   k4a_calibration_t calibration{};
   k4a_transformation_t transformation = nullptr;
   std::vector<uint8_t> raw_calibration;
@@ -151,10 +167,42 @@ struct Source {
         k4a_device_stop_imu(device);
       if (started)
         k4a_device_stop_cameras(device);
+      if (restore_exposure)
+        k4a_device_set_color_control(device, K4A_COLOR_CONTROL_EXPOSURE_TIME_ABSOLUTE,
+                                     previous_mode, previous_exposure);
       k4a_device_close(device);
     }
   }
 };
+
+void configure_sync(Source &source, const json &config, k4a_device_configuration_t &settings) {
+  const auto mode = config.value("wired_sync_mode", std::string("standalone"));
+  if (mode == "standalone")
+    return;
+  Dl_info info{};
+  require(dladdr(reinterpret_cast<const void *>(&k4a_device_start_cameras), &info) && info.dli_fname &&
+              std::string(info.dli_fname).rfind("/opt/orbbec-k4a/lib/", 0) == 0,
+          "Wired capture must use the Orbbec SDK environment via orbbec-exec");
+  require((mode == "master" || mode == "subordinate") && settings.synchronized_images_only,
+          "Wired capture requires an RGBD master or subordinate");
+  const int delay = config.at("subordinate_delay_off_master_usec");
+  require(mode == "master" ? delay == 0 : (delay >= 160 && delay <= 1000),
+          "Invalid subordinate delay");
+  settings.wired_sync_mode = mode == "master" ? K4A_WIRED_SYNC_MODE_MASTER : K4A_WIRED_SYNC_MODE_SUBORDINATE;
+  settings.subordinate_delay_off_master_usec = delay;
+  // Femto Bolt does not implement k4a_device_get_sync_jack. The rig worker
+  // requires actual timestamp-matched frames, including from the subordinate.
+  const int exposure = config.at("exposure_us");
+  require(exposure >= 500 && exposure <= 30000 && exposure % 100 == 0, "Invalid rig exposure");
+  require(k4a_device_get_color_control(source.device, K4A_COLOR_CONTROL_EXPOSURE_TIME_ABSOLUTE,
+              &source.previous_mode, &source.previous_exposure) == K4A_RESULT_SUCCEEDED,
+          "Cannot read current color exposure");
+  source.restore_exposure = true;
+  require(k4a_device_set_color_control(source.device, K4A_COLOR_CONTROL_EXPOSURE_TIME_ABSOLUTE,
+              K4A_COLOR_CONTROL_MODE_MANUAL, exposure) == K4A_RESULT_SUCCEEDED,
+          "Cannot configure manual color exposure for wired capture");
+}
+
 struct Tracker {
   k4abt_tracker_t handle = nullptr;
   k4a_image_t body_index_map = nullptr;
@@ -199,6 +247,34 @@ const char *pdse_sdk_version() { return K4ABT_VERSION_STR; }
 int pdse_abi_version() { return 3; }
 
 // Additive offline geometry API. No camera or body tracker is opened.
+const char *pdse_color_geometry(const char *raw_json, const char *depth, const char *color) {
+  return checked([&]() -> const char * {
+    k4a_calibration_t calibration{};
+    std::string raw(raw_json);
+    require(!raw.empty() && depth_mode(depth) != K4A_DEPTH_MODE_OFF &&
+                color_resolution(color) != K4A_COLOR_RESOLUTION_OFF,
+            "Color geometry requires RGBD calibration");
+    require(k4a_calibration_get_from_raw(&raw[0], raw.size() + 1, depth_mode(depth),
+                color_resolution(color), &calibration) == K4A_RESULT_SUCCEEDED,
+            "Cannot decode camera calibration for color geometry");
+    const auto &camera = calibration.color_camera_calibration;
+    const auto &p = camera.intrinsics.parameters.param;
+    require(camera.intrinsics.type == K4A_CALIBRATION_LENS_DISTORTION_MODEL_BROWN_CONRADY &&
+                camera.intrinsics.parameter_count >= 14 && p.codx == 0 && p.cody == 0,
+            "Color lens model is incompatible with OpenCV Brown-Conrady distortion");
+    const auto &transform = calibration.extrinsics[K4A_CALIBRATION_TYPE_DEPTH][K4A_CALIBRATION_TYPE_COLOR];
+    const auto &r = transform.rotation;
+    const auto &t = transform.translation;
+    json_result = json{
+        {"width", camera.resolution_width}, {"height", camera.resolution_height},
+        {"matrix", {{p.fx, 0, p.cx}, {0, p.fy, p.cy}, {0, 0, 1}}},
+        {"distortion", {p.k1, p.k2, p.p1, p.p2, p.k3, p.k4, p.k5, p.k6}},
+        {"depth_to_color", {{"rotation", {{r[0], r[1], r[2]}, {r[3], r[4], r[5]}, {r[6], r[7], r[8]}}},
+                            {"translation_mm", {t[0], t[1], t[2]}}}}}.dump();
+    return json_result.c_str();
+  }, static_cast<const char *>(nullptr));
+}
+
 void *pdse_projection_create(const char *raw_json, const char *depth, const char *color) {
   return checked([&]() -> void * {
     auto projection = std::make_unique<Projection>();
@@ -279,6 +355,27 @@ void *pdse_recording_open(const char *path) {
       static_cast<void *>(nullptr));
 }
 
+// Enumerate in the same index space used for capture. Open one handle at a
+// time to read its identity without starting streams or configuring sync.
+const char *pdse_camera_devices() {
+  return checked(
+      []() -> const char * {
+        const uint32_t count = k4a_device_get_installed_count();
+        require(count <= 256, "Too many camera devices");
+        json devices = json::array();
+        for (uint32_t index = 0; index < count; ++index) {
+          Scoped<k4a_device_t, k4a_device_close> device;
+          require(k4a_device_open(index, &device.value) == K4A_RESULT_SUCCEEDED,
+                  "Cannot open a camera for discovery. Check USB access and close other camera apps.");
+          const auto serial = device_serial(device.value);
+          devices.push_back({{"index", index}, {"serial_number", serial}});
+        }
+        json_result = json{{"devices", devices}}.dump();
+        return json_result.c_str();
+      },
+      static_cast<const char *>(nullptr));
+}
+
 void *pdse_camera_open(const char *settings) {
   return checked(
       [&]() -> void * {
@@ -290,18 +387,10 @@ void *pdse_camera_open(const char *settings) {
                 "library selection");
         require(k4a_device_open(index, &source->device) == K4A_RESULT_SUCCEEDED,
                 "Cannot open camera");
-        size_t size = 0;
-        require(k4a_device_get_serialnum(source->device, nullptr, &size) ==
-                    K4A_BUFFER_RESULT_TOO_SMALL,
-                "Cannot query camera serial number");
-        std::vector<char> serial(size);
-        require(k4a_device_get_serialnum(source->device, serial.data(),
-                                         &size) == K4A_BUFFER_RESULT_SUCCEEDED,
-                "Cannot read camera serial number");
-        source->serial = serial.data();
+        source->serial = device_serial(source->device);
         const auto requested = config.value("serial_number", std::string());
         require(requested.empty() || requested == source->serial,
-                "Camera serial does not match the requested device index");
+                "Camera serial does not match the requested device index. Rescan cameras and check the roles.");
         k4a_device_configuration_t capture_config =
             K4A_DEVICE_CONFIG_INIT_DISABLE_ALL;
         capture_config.color_format = K4A_IMAGE_FORMAT_COLOR_MJPG;
@@ -319,9 +408,10 @@ void *pdse_camera_open(const char *settings) {
                                   : K4A_FRAMES_PER_SECOND_30);
         capture_config.synchronized_images_only =
             capture_config.depth_mode != K4A_DEPTH_MODE_OFF;
+        configure_sync(*source, config, capture_config);
         source->depth = capture_config.depth_mode;
         source->color = capture_config.color_resolution;
-        size = 0;
+        size_t size = 0;
         require(
             k4a_device_get_raw_calibration(source->device, nullptr, &size) ==
                 K4A_BUFFER_RESULT_TOO_SMALL,
@@ -464,7 +554,11 @@ const char *pdse_source_metadata(void *handle) {
             json{{"raw_calibration", calibration_text(source.raw_calibration)},
                  {"depth_mode", depth_name(source.depth)},
                  {"color_resolution", color_name(source.color)},
-                 {"serial_number", source.serial}}
+                 {"serial_number", source.serial},
+                 {"wired_sync_mode", source.config.wired_sync_mode == K4A_WIRED_SYNC_MODE_MASTER ? "master" :
+                                      source.config.wired_sync_mode == K4A_WIRED_SYNC_MODE_SUBORDINATE ? "subordinate" :
+                                      "standalone"},
+                 {"subordinate_delay_off_master_usec", source.config.subordinate_delay_off_master_usec}}
                 .dump();
         return json_result.c_str();
       },

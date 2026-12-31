@@ -1,9 +1,23 @@
-"""SDK depth projection, independent of live cameras, IMU and body inference."""
+"""Offline camera geometry, independent of live cameras, IMU and body inference."""
 
 import ctypes as ct
 
+from pdse.types.calibration import Calibration
 from pdse.types.frames import Image
 from pdse.utils.adapters.k4a._native import NativeLibrary, _ImageView
+
+
+def color_geometry(calibration: Calibration) -> dict:
+    """Decode the mode-specific RGB lens and depth-to-RGB transform without opening hardware."""
+    native = NativeLibrary()
+    try:
+        function = native.lib.pdse_color_geometry
+    except AttributeError as error:
+        raise RuntimeError("Color geometry API is not built; rebuild the pdse_k4a target") from error
+    function.argtypes = [ct.c_char_p] * 3
+    function.restype = ct.c_char_p
+    return native.read_json(function(calibration.raw_json.encode(), calibration.depth_mode.encode(),
+                                     calibration.color_resolution.encode()))
 
 
 class DepthProjector:
