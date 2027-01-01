@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from typing import Optional
 
+from pdse.inputs.cameras.config import CameraConfig
 from pdse.utils.geometry.rig_calibration import MIN_PAIRS
 from pdse.utils.geometry.rig_level import validate_level
 from pdse.utils.storage.permissions import OUTPUT_DIR_MODE, OUTPUT_FILE_MODE, create_output_directory
@@ -69,6 +70,28 @@ def save_json(path, data):
 
 def cameras(record):
     return {key: record[key] for key in _CAMERA_FIELDS}
+
+
+def media_name(record):
+    """Use the single-camera capture suffix and keep the full session ID in the manifest."""
+    settings, key = record["settings"], record["id"]
+    video = record["schema_version"] == _SCHEMAS[RECORDINGS]
+    if not _id(key) or not (video or record["schema_version"] == _SCHEMAS[PHOTOS]):
+        raise ValueError("Expected a dual-camera recording or photo ID")
+    # Settings can come from a file on disk. Validate them before building a path.
+    config = CameraConfig(color_resolution=settings["color"], depth_mode=settings["depth"], fps=settings["fps"])
+    suffix = "_dual_{}_{}".format(config.color_resolution, config.depth_mode)
+    if video:
+        suffix += "_{}fps".format(config.fps)
+    stem = Path(settings["name"].replace("\\", "/")).name
+    if video and stem.lower().endswith(".mkv"):
+        stem = stem[:-4]
+    stem = "".join(c if c.isalnum() or c in "-_ " else "_" for c in stem)[:100 - len(suffix)].strip()
+    suffix += "-" + key[:8]
+    # Leave space for inference artifacts, including ResultWriter's temporary filename.
+    limit = 255 - len(suffix + ".-keypoints-00000000.json-00000000.tmp")
+    stem = stem.encode("utf-8")[:limit].decode("utf-8", "ignore").rstrip()
+    return (stem or ("recording" if video else "photo")) + suffix
 
 
 def _validate_media(collection, item):
@@ -142,24 +165,27 @@ def read_extrinsics(path):
 
 
 def media_collection(path):
-    """Recognize a session directory, including the previous rigs/<collection> layout."""
-    if not _id(path.name):
+    """Identify public session groups, including damaged groups whose members must stay together."""
+    if path.parent.name not in MEDIA_FOLDERS.values() or path.parent.parent.name == "rigs":
         return None
-    if path.parent.name == "videos" or (path.parent.name == RECORDINGS and path.parent.parent.name == "rigs"):
-        return RECORDINGS
-    if path.parent.name == PHOTOS:
-        # An ordinary photo may have been given a 32-digit name outside PDSE.
-        if (path / "metadata.json").is_file() and not (path / "manifest.json").exists():
+    if not (path / "manifest.json").is_file():
+        if (path / "metadata.json").is_file() or not re.fullmatch(r".+_dual_.+-[0-9a-f]{8}", path.name):
             return None
-        return PHOTOS
-    return None
+    return RECORDINGS if path.parent.name == "videos" else PHOTOS
 
 
 def read_media_manifest(path):
     collection = media_collection(path)
     if not collection or path.is_symlink() or path.parent.is_symlink() or not path.is_dir():
         raise ValueError("Invalid dual-camera session path")
-    return _validate(collection, path.name, _load(path / "manifest.json"))
+    data = _load(path / "manifest.json")
+    item = _validate(collection, data.get("id"), data)
+    try:
+        if path.name != media_name(item):
+            raise ValueError("Dual-camera folder does not match its manifest")
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid dual-camera stream settings") from error
+    return item
 
 
 class RigRepository:
@@ -173,33 +199,50 @@ class RigRepository:
             raise ValueError("Invalid rig collection")
         return path
 
-    def legacy_media(self, collection):
-        if collection not in MEDIA_FOLDERS:
-            return
-        folder = self.root / collection
-        if not self.root.is_symlink() and not folder.is_symlink():
-            for path in folder.glob("*"):
-                if not path.is_symlink() and path.is_dir() and media_collection(path) == collection:
-                    yield path
+    @staticmethod
+    def _find_media(folder, key):
+        # Different sessions can share an eight-character prefix. Compare the full manifest ID.
+        for candidate in folder.glob("*_dual_*-{}".format(key[:8])):
+            try:
+                if read_media_manifest(candidate)["id"] == key:
+                    return candidate
+            except (ValueError, OSError):
+                continue
+        return None
 
     def path(self, collection, key):
         if not _id(key):
             raise ValueError("Invalid rig identifier")
-        path = self._folder(collection) / key
+        folder = self._folder(collection)
+        if collection in MEDIA_FOLDERS:
+            path = self._find_media(folder, key)
+            if path is None:
+                raise FileNotFoundError("Rig session does not exist")
+            return path
+        path = folder / key
         if path.is_symlink():
             raise ValueError("A rig record cannot be a symlink")
-        if collection in MEDIA_FOLDERS and not path.exists():
-            legacy = self.root / collection / key
-            if not legacy.parent.is_symlink() and not legacy.is_symlink() and legacy.is_dir():
-                return legacy
         return path
+
+    def destination(self, collection, key, settings):
+        """Compute a new job's path before any data are staged or published."""
+        if collection not in MEDIA_FOLDERS:
+            return self.path(collection, key)
+        name = media_name({"schema_version": _SCHEMAS[collection], "id": key, "settings": settings})
+        return self._folder(collection) / name
 
     def read(self, collection, key):
         path = self.path(collection, key)
+        return self._read_path(collection, path, key)
+
+    @staticmethod
+    def _read_path(collection, path, key=None):
         if not path.is_dir():
             raise FileNotFoundError("Rig record does not exist")
         item = (read_media_manifest(path) if collection in MEDIA_FOLDERS else
-                _validate(collection, key, _load(path / "manifest.json")))
+                _validate(collection, path.name, _load(path / "manifest.json")))
+        if key is not None and item["id"] != key:
+            raise ValueError("Rig session identifier changed")
         if collection == RECORDINGS:
             for name in ("a.mkv", "b.mkv", "pairs.jsonl"):
                 file = path / name
@@ -208,15 +251,17 @@ class RigRepository:
         return item
 
     def _records(self, collection):
-        items = []
-        keys = {path.name for path in self._folder(collection).glob("*") if _id(path.name)}
-        keys.update(path.name for path in self.legacy_media(collection))
-        for key in keys:
+        items = {}
+        pattern = "*_dual_*-????????" if collection in MEDIA_FOLDERS else "*"
+        for path in self._folder(collection).glob(pattern):
+            if path.is_symlink():
+                continue
             try:
-                items.append(self.read(collection, key))
+                item = self._read_path(collection, path)
+                items[item["id"]] = item
             except (OSError, ValueError):
                 continue
-        return sorted(items, key=lambda item: (-item["created"], item["id"]))
+        return sorted(items.values(), key=lambda item: (-item["created"], item["id"]))
 
     def list(self):
         return {collection: self._records(collection) for collection in _SCHEMAS}
@@ -247,11 +292,13 @@ class RigRepository:
         return {**report, "points_a": cloud["points_a"], "points_b": cloud["points_b"]}
 
     def publish(self, collection, key, created, staged, result):
-        destination = self.path(collection, key)
-        create_output_directory(destination.parent, exist_ok=True)
-        if destination.exists() or staged.is_symlink():
-            raise FileExistsError(destination)
         item = {**result, "schema_version": _SCHEMAS[collection], "id": key, "created": created}
-        save_json(staged / "manifest.json", _validate(collection, key, item))
+        _validate(collection, key, item)
+        destination = self.destination(collection, key, item.get("settings"))
+        create_output_directory(destination.parent, exist_ok=True)
+        if (destination.exists() or destination.is_symlink() or staged.is_symlink()
+                or (collection in MEDIA_FOLDERS and self._find_media(destination.parent, key))):
+            raise FileExistsError(destination)
+        save_json(staged / "manifest.json", item)
         staged.chmod(OUTPUT_DIR_MODE)
         staged.rename(destination)

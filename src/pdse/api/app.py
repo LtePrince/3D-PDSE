@@ -22,6 +22,7 @@ from pdse.analysis.posture import analyze_posture
 from pdse.api.rigs import rig_routes
 from pdse.api.schemas import AnalysisRequest, FileAction, InferenceRequest, RecordingRequest, PhotoRequest, SkeletonRequest
 from pdse.inputs.preview import read_rgb_preview
+from pdse.inputs.rig import master_rgb_source, rig_input
 from pdse.runtime.jobs import JobManager
 from pdse.types.skeleton import SkeletonFitError
 from pdse.utils.storage.calibrations import list_calibrations
@@ -113,7 +114,7 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     def capabilities():
         return {"service": "3D-PDSE", "default_directory": "outputs", "base_directory": str(base),
                 "inference_ready": jobs.model_path.is_file(), "recording_ready": jobs.camera_library.is_file(),
-                "inputs": ["k4a_rgbd_mkv", "rgbd_photo"], "devices": ["cpu", "cuda"],
+                "inputs": ["k4a_rgbd_mkv", "rgbd_photo", "rig_recording", "rig_photo"], "devices": ["cpu", "cuda"],
                 "skeleton": {"device": "cuda", "templates": available_templates()}}
 
     @app.get("/api/v1/resources")
@@ -198,7 +199,9 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
 
     @app.get("/api/v1/resources/photo/preview")
     def photo_preview(path: str, directory: str = "outputs"):
-        source = library(directory).validate_path(path)
+        source = library(directory).validate_path(path, allow_dual=True)
+        if media_collection(source):
+            source = master_rgb_source(source)
         frame, _ = read_photo(source)
         return Response(frame.color.data, media_type="image/jpeg",
                         headers={"Cache-Control": "no-store"})
@@ -208,7 +211,9 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
                     timestamp_usec: int = Query(..., ge=0, lt=2 ** 63),
                     camera_calibration_id: str = Query(..., pattern="^[0-9a-f]{64}$"), directory: str = "outputs"):
         store = library(directory)
-        source = store.validate_path(store.root / path)
+        source = store.validate_path(store.root / path, allow_dual=True)
+        if media_collection(source):
+            source = master_rgb_source(source, frame_id)
         recording = source.is_file() and source.suffix.lower() == ".mkv"
         if recording and not recording_previews.acquire(blocking=False):
             raise HTTPException(429, "Recording previews are busy. Retry shortly.")
@@ -235,8 +240,8 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         if source.is_dir():
             if media_collection(source):
                 return StreamingResponse(rig_archive(source), media_type="application/zip",
-                                         headers={"Content-Disposition":
-                                                  'attachment; filename="dual-{}.zip"'.format(source.name)})
+                                         headers={"Content-Disposition": "attachment; filename*=UTF-8''{}".format(
+                                             quote(source.name + ".zip"))})
             if store.inspect(source)["kind"] == "masks":
                 archive = mask_archive(source)
                 def chunks():
@@ -351,8 +356,10 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
     @app.post("/api/v1/jobs/inference", status_code=202)
     def inference(action: InferenceRequest, directory: str = "outputs"):
         store = library(directory)
-        source = store.validate_path(action.path)
-        if source.is_dir() and store.inspect(source)["kind"] == "photo":
+        source = store.validate_path(action.path, allow_dual=True)
+        if media_collection(source):
+            rig_input(source)
+        elif source.is_dir() and store.inspect(source)["kind"] == "photo":
             read_photo(source)  # Complete buffers and calibration are checked before starting a job.
         elif not source.is_file() or source.suffix.lower() != ".mkv":
             raise ValueError("Inference requires an RGBD photo folder or MKV recording")

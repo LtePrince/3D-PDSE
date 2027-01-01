@@ -74,8 +74,9 @@ def _check_row(row, index, previous, settings):
     return abs(skew)
 
 
-def _read_index(path, metadata, settings):
-    first, previous, maximum = None, None, 0
+def recording_pairs(path, metadata, settings):
+    """Replay the same timing and monotonicity checks used at publication."""
+    previous = None
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for index in range(1, metadata["count"] + 1):
@@ -83,13 +84,23 @@ def _read_index(path, metadata, settings):
             if not line.endswith(b"\n"):
                 raise ValueError("Missing or oversized recording pair")
             digest.update(line)
-            row = json.loads(line)
-            maximum = max(maximum, _check_row(row, index, previous, settings))
-            if index == 1:
-                first = row
+            try:
+                row = json.loads(line)
+                _check_row(row, index, previous, settings)
+            except (KeyError, TypeError, RecursionError) as error:
+                raise ValueError("Malformed recording pair {}".format(index)) from error
             previous = row
+            yield row
         if stream.read(1) or metadata["index_sha256"] != digest.hexdigest():
             raise ValueError("Recording pair index does not match the worker result")
+
+
+def _read_index(path, metadata, settings):
+    first, maximum = None, 0
+    for row in recording_pairs(path, metadata, settings):
+        if first is None:
+            first = row
+        maximum = max(maximum, abs(row["skew_us"]))
     return first, maximum
 
 

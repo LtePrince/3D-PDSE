@@ -176,6 +176,20 @@ class APITests(unittest.TestCase):
         self.assertEqual(self.jobs.calls[-1][1], "recording")
         self.assertEqual(self.client.post("/api/v1/jobs/recording", json={"duration": -1}).status_code, 422)
 
+    def test_inference_validates_fusion_strategy_before_starting_worker(self):
+        path = self.base / "outputs/videos/walk_dual_720p_NFOV_UNBINNED_15fps-12345678"
+        path.mkdir()
+        (path / "manifest.json").touch()
+        with patch("pdse.api.app.rig_input") as validate:
+            for options, expected in (({}, "kinematic"), ({"fusion_strategy": "confidence"}, "confidence")):
+                response = self.client.post("/api/v1/jobs/inference", json={"path": str(path), **options})
+                self.assertEqual(response.status_code, 202, response.text)
+                self.assertEqual(self.jobs.calls[-1][3]["fusion_strategy"], expected)
+            response = self.client.post("/api/v1/jobs/inference", json={"path": str(path), "fusion_strategy": "other"})
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(validate.call_count, 2)
+            self.assertEqual(len(self.jobs.calls), 2)
+
     def test_wide_recording_modes_reject_unsupported_fps_before_starting_a_job(self):
         for depth, fps in (("WFOV_2X2BINNED", 30), ("WFOV_UNBINNED", 15), ("WFOV_UNBINNED", 5)):
             with self.subTest(depth=depth, fps=fps):
@@ -239,6 +253,8 @@ class JobTests(unittest.TestCase):
             self.assertEqual(final["masks_status"], "completed")
             self.assertFalse(list((library.root / ".jobs").glob("*.masks")))
             self.assertIn("--max-frames", calls[0][0])
+            self.assertNotIn("--fusion-strategy", calls[0][0])
+            self.assertNotIn("fusion_strategy", final)
             self.assertNotIn("orbbec-exec", " ".join(calls[0][0]))
             self.assertIsNone(manager.active)
             snapshot = manager.event_snapshot()

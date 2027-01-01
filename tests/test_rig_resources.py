@@ -14,7 +14,7 @@ from pdse.inputs.cameras.config import RigCaptureConfig
 from pdse.utils.storage.library import ResourceLibrary
 from pdse.utils.storage.rig_pairs import describe_capture
 from pdse.utils.storage.rig_resources import delete_rig_group, rig_archive, rig_group
-from pdse.utils.storage.rigs import RigRepository
+from pdse.utils.storage.rigs import RigRepository, media_name
 from test_rig_jobs import write_pairs
 from test_rig_preview import rig_cameras
 
@@ -33,7 +33,7 @@ class RigResourceTests(unittest.TestCase):
         write_pairs(self.staged, total=2)
         item = describe_capture(self.staged, dict(self.settings, count=3, delay=0))
         self.repo.publish("photos", "1" * 32, 1, self.staged, dict(item, calibration_id=None))
-        return self.root / "photos" / ("1" * 32)
+        return self.root / "photos" / "display-name_dual_720p_NFOV_UNBINNED-11111111"
 
     def video(self, size=4096):
         self.staged.mkdir()
@@ -51,7 +51,7 @@ class RigResourceTests(unittest.TestCase):
             "complete": True, "max_skew_us": 0, "index_sha256": hashlib.sha256(data).hexdigest(),
             "calibration_id": None,
         })
-        return self.root / "videos" / ("2" * 32)
+        return self.root / "videos" / "display-name_dual_720p_NFOV_UNBINNED_15fps-22222222"
 
     def assert_archive(self, path):
         expected = {file.relative_to(path).as_posix(): file.read_bytes() for file in path.rglob("*") if file.is_file()}
@@ -84,35 +84,40 @@ class RigResourceTests(unittest.TestCase):
         delete_rig_group(video)
         self.assertFalse(video.exists())
 
-    def test_opening_and_listing_the_library_leave_existing_sessions_in_place(self):
+    def test_only_descriptive_session_names_are_accepted(self):
         for group, collection in ((self.video(), "recordings"), (self.photos(), "photos")):
-            with self.subTest(collection=collection):
-                previous = self.repo.root / collection / group.name
-                previous.parent.mkdir(parents=True)
-                group.rename(previous)
-                manifest = (previous / "manifest.json").read_bytes()
-                for _ in range(2):
-                    library = ResourceLibrary(self.root, [self.root])
-                    self.assertIn(str(previous), {item["path"] for item in library.list()})
-                    self.assertEqual(library.rigs.path(collection, group.name), previous)
-                    self.assertFalse(group.exists())
-                    self.assertEqual((previous / "manifest.json").read_bytes(), manifest)
+            key = rig_group(group)[0]["id"]
+            self.assertEqual(self.repo.path(collection, key), group)
+            self.assertEqual(self.repo.list()[collection][0]["id"], key)
+            self.assert_rejected(group.rename(group.with_name(key)))
+            self.assertFalse(self.repo.list()[collection])
+            with self.assertRaises(FileNotFoundError):
+                self.repo.read(collection, key)
 
-                # An operator can move the entire directory while retaining the session ID.
-                previous.rename(group)
-                paths = [item["path"] for item in library.list()]
-                self.assertNotIn(str(previous), paths)
-                self.assertEqual(paths.count(str(group)), 1)
-                self.assertEqual(library.rigs.read(collection, group.name)["id"], group.name)
+    def test_full_id_and_manifest_name_checked_even_for_shared_prefix(self):
+        path = self.video()
+        self.assertEqual(self.repo.path("recordings", "2" * 32), path)
+        with self.assertRaises(FileNotFoundError):
+            self.repo.read("recordings", "2" * 8 + "3" * 24)
+        renamed = path.rename(path.with_name("other"))
+        self.assert_rejected(renamed)
+        self.assertFalse(self.repo.list()["recordings"])
+        library = ResourceLibrary(self.root, [self.root])
+        with self.assertRaises(ValueError):
+            library.validate_path(renamed / "a.mkv")
 
-    def test_legacy_layouts_have_the_same_download_and_deletion_guards(self):
-        for group, collection in ((self.video(), "recordings"), (self.photos(), "photos")):
-            destination = self.repo.root / collection / group.name
-            destination.parent.mkdir(parents=True)
-            group.rename(destination)
-            self.assert_archive(destination)
-            delete_rig_group(destination)
-            self.assertFalse(destination.exists())
+    def test_names_sanitize_labels_preserve_settings_and_bound_utf8(self):
+        path = self.video()
+        record, _ = rig_group(path)
+        record["settings"]["name"] = "../notes/folder\\a?.MKV"
+        self.assertEqual(media_name(record), "a__dual_720p_NFOV_UNBINNED_15fps-22222222")
+        record["settings"]["name"] = "测" * 100
+        name = media_name(record)
+        self.assertLessEqual(len((name + ".zip").encode("utf-8")), 255)
+        self.assertTrue(name.endswith("_dual_720p_NFOV_UNBINNED_15fps-22222222"))
+        record["settings"]["depth"] = "../../other"
+        with self.assertRaises(ValueError):
+            media_name(record)
 
     def assert_rejected(self, path):
         for operation in (rig_archive, delete_rig_group):

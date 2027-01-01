@@ -16,16 +16,19 @@ import uuid
 
 from pdse.inputs.recordings import RGBDRecording
 from pdse.runtime.camera_discovery import discover_cameras
+from pdse.runtime.rig_inference import finish_rig_inference
 from pdse.runtime.rig_jobs import RIG_CAMERA_COMMANDS, RIG_COMMANDS, RigJob
 from pdse.runtime.rig_preview import read_preview_snapshot
 from pdse.runtime.workers import SOURCE_ROOT, orbbec_command, worker_environment
 from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
 from pdse.types.skeleton import SkeletonFitError
+from pdse.utils.constants.fusion_configs import DEFAULT_FUSION_STRATEGY, FUSION_STRATEGIES
 from pdse.utils.storage.skel_models import available_templates, model_dir
 from pdse.utils.storage.skeleton import keypoint_snapshot, read_skeleton_result, skeleton_name
 from pdse.utils.storage.photos import read_photo
 from pdse.utils.storage.calibrations import publish_snapshot
 from pdse.utils.storage.masks import SCHEMA as MASKS_SCHEMA, masks_destination
+from pdse.utils.storage.rigs import media_collection, read_media_manifest
 from pdse.utils.storage.permissions import OUTPUT_FILE_MODE
 from pdse.pipeline.back_surface import prepare_photo_analysis
 from pdse.utils.storage.analyses import AnalysisRun, create_run, read_manifest
@@ -117,7 +120,8 @@ class JobManager:
                 library.folder(".jobs")
                 output = library.folder("skeletons") / skeleton_name(observation.source_file, job_id)
             else:
-                output = library.destination(source.stem + "-keypoints", "json")
+                session = read_media_manifest(source) if media_collection(source) else None
+                output = library.destination(source.stem, "json", stem_suffix="-keypoints")
             job = {"id": job_id, "kind": kind, "status": "running", "directory": str(library.root),
                    "source_id": library.identity(source) if source else None, "source_path": str(source) if source else None, "output_id": None,
                    "captures_read": 0, "elapsed_seconds": 0, "error": None,
@@ -132,7 +136,7 @@ class JobManager:
                 if kind == "rig_preview":
                     job["calibration_id"] = options.get("calibration_id")
                 elif kind in ("rig_recording", "rig_photo"):
-                    job.update(filename=options["name"], calibration_id=None)
+                    job.update(calibration_id=None)
             if kind == "skeleton":
                 job.update(**template, frame_id=observation.frame_id, body_id=observation.body_id,
                            timestamp_usec=observation.timestamp_usec, keypoints_sha256=options["keypoints_sha256"],
@@ -143,7 +147,16 @@ class JobManager:
                                                                 for stage in ANALYSIS_STAGES})
                 state.update(analysis_mtime=None, protected_paths=[Path(value) for value in request["inputs"].values() if value])
             if kind == "inference":
+                if session:
+                    strategy = options.get("fusion_strategy", DEFAULT_FUSION_STRATEGY)
+                    if strategy not in FUSION_STRATEGIES:
+                        raise ValueError("Unsupported fusion strategy: " + str(strategy))
+                    job.update(camera_mode="dual", calibration_id=session["calibration_id"], session_id=session["id"],
+                               fusion_strategy=strategy)
                 state["masks_output"] = masks_destination(library.root / "masks", source)
+                if session:
+                    path = state["masks_output"]
+                    state["masks_b_output"] = path.with_name(path.name + "-b")
                 state["masks_staging"] = library.root / ".jobs" / (job_id + ".masks")
                 job.update(masks_path=None, masks_status=None)
             if kind == "calibration":
@@ -254,6 +267,7 @@ class JobManager:
             info = self.jobs[self.active]["info"]
             paths = [info["source_path"], self.jobs[self.active]["output"]]
             paths.append(self.jobs[self.active].get("masks_output"))
+            paths.append(self.jobs[self.active].get("masks_b_output"))
             paths.extend(self.jobs[self.active].get("photo_outputs", []))
             paths.extend(self.jobs[self.active].get("protected_paths", []))
             return any(p and (Path(path) == Path(p) or Path(p) in Path(path).parents) for p in paths)
@@ -437,13 +451,16 @@ class JobManager:
                 # This service must be launched in the normal Microsoft SDK environment.
                 if "/opt/orbbec" in environment.get("LD_LIBRARY_PATH", ""):
                     raise ValueError("Start pdse serve without orbbec-exec or an Orbbec LD_LIBRARY_PATH")
-                command = [sys.executable, "-m", "pdse", "offline", str(source), "--output", str(output),
+                target = state["masks_staging"] / "keypoints.json" if "masks_b_output" in state else output
+                command = [sys.executable, "-m", "pdse", "offline", str(source), "--output", str(target),
                            "--device", options["device"], "--model", str(self.model_path),
                            "--floor-calibration-dir", str(library.root / "calibrations"),
                            "--masks-output", str(state["masks_staging"] / "result"),
                            "--gpu-device-id", str(options["gpu_index"]), "--timeout-ms", str(options["timeout_ms"])]
                 if options["max_frames"]:
                     command += ["--max-frames", str(options["max_frames"])]
+                if "fusion_strategy" in info:
+                    command += ["--fusion-strategy", info["fusion_strategy"]]
             with log_path.open("w") as log:
                 process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
                 with self.lock:
@@ -496,6 +513,13 @@ class JobManager:
                     raise RuntimeError("Calibration camera failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
                 with self.lock:
                     info["status"] = "cancelled" if state["event"].is_set() else "completed"
+                return
+            if "masks_b_output" in state:
+                if state["event"].is_set():
+                    raise InterruptedError()
+                if code != 0:
+                    raise RuntimeError("Inference failed (exit {}): {}".format(code, self._tail(log_path)[-2000:]))
+                finish_rig_inference(state, self.lock)
                 return
             if state["event"].is_set() and info["kind"] == "inference":
                 output.unlink(missing_ok=True)

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional, get_args
 
+from pdse.utils.constants.fusion_configs import DEFAULT_FUSION_STRATEGY, FUSION_STRATEGIES, FusionStrategy
+
 
 @dataclass(frozen=True)
 class K4ABTConfig:
@@ -26,10 +28,13 @@ class OfflineConfig:
     overwrite: bool = False
     floor_calibration_dir: Optional[Path] = None
     masks_output: Optional[Path] = None
+    fusion_strategy: FusionStrategy = DEFAULT_FUSION_STRATEGY
 
     def __post_init__(self) -> None:
         if self.max_frames is not None and self.max_frames <= 0:
             raise ValueError("max_frames must be positive")
+        if self.fusion_strategy not in FUSION_STRATEGIES:
+            raise ValueError("Unsupported fusion strategy: " + str(self.fusion_strategy))
 
 
 SKELGender = Literal["female", "male"]

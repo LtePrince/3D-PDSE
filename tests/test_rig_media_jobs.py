@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import threading
 from unittest.mock import Mock, patch
+from urllib.parse import unquote
 import zipfile
 
 from pdse.runtime import rig_capture
@@ -22,18 +23,22 @@ DEVICES = {"master_serial": "A", "subordinate_serial": "B", "color": "720p"}
 
 class RigMediaJobs(RigHttpCase):
     def check_resource(self, key, kind, label, count):
-        folder = self.base / ("videos" if kind == "video" else "photos") / key
+        suffix = "_15fps" if kind == "video" else ""
+        name = "{}_dual_720p_NFOV_UNBINNED{}-{}".format(label, suffix, key[:8])
+        folder = self.base / ("videos" if kind == "video" else "photos") / name
         self.assertTrue(folder.is_dir())
         item, = self.client.get(API + "/resources").json()["items"]
         self.assertTrue(item["valid"], item["error"])
         self.assertEqual((item["kind"], item["camera_mode"], item["path"]), (kind, "dual", str(folder)))
-        self.assertEqual((item["name"], item["frames"], item["serial_a"], item["serial_b"]), (label, count, "A", "B"))
+        self.assertEqual((item["name"], item["frames"], item["serial_a"], item["serial_b"]), (name, count, "A", "B"))
         params = {"path": str(folder)}
         self.assertEqual(self.client.get(API + "/resources/inspect", params=params).json(), item)
-        self.assertEqual(self.client.post(API + "/jobs/inference", json=params).status_code, 400)
+        if not item["calibration_id"]:
+            self.assertEqual(self.client.post(API + "/jobs/inference", json=params).status_code, 400)
         self.assertEqual(self.client.get(API + "/resources", params={"directory": str(folder)}).status_code, 400)
         download = self.client.get(API + "/resources/file", params=params)
         self.assertEqual(download.headers["content-type"], "application/zip")
+        self.assertIn(name + ".zip", unquote(download.headers["content-disposition"]))
         with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
             expected = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*") if p.is_file()}
             self.assertEqual(set(archive.namelist()), set(expected))
@@ -42,6 +47,7 @@ class RigMediaJobs(RigHttpCase):
                 self.assertEqual(archive.read(name), path.read_bytes())
         for member in ("manifest.json", "a.mkv" if kind == "video" else "0001/a"):
             path = {"path": str(folder / member)}
+            self.assertEqual(self.client.post(API + "/jobs/inference", json=path).status_code, 400)
             self.assertEqual(self.client.get(API + "/resources/file", params=path).status_code, 400)
             self.assertEqual(self.client.request("DELETE", API + "/resources/file", json=path).status_code, 400)
             self.assertTrue((folder / member).exists())
@@ -84,7 +90,8 @@ class RigMediaJobs(RigHttpCase):
         with patch("pdse.runtime.jobs.subprocess.Popen", run):
             key = self.start("photo", **DEVICES, name="standing", count=2, delay=3)
             job = self.finish(key)
-        self.assertEqual((job["kind"], job["output_id"], job["filename"]), ("rig_photo", key, "standing"))
+        self.assertEqual((job["kind"], job["output_id"], job["filename"]),
+                         ("rig_photo", key, "standing_dual_720p_NFOV_UNBINNED-" + key[:8]))
         self.assertEqual((job["captures_read"], job["photo_count"], job["calibration_id"]), (2, 2, "2" * 32))
         history = self.client.get(API + "/rigs").json()
         self.assertEqual(history["captures"], [])
@@ -108,14 +115,14 @@ class RigMediaJobs(RigHttpCase):
             return Worker(130)
 
         with patch("pdse.runtime.jobs.subprocess.Popen", run):
-            key = self.start("photo", **DEVICES, count=5)
+            key = self.start("photo", **DEVICES, name="站姿 1", count=5)
             job = self.finish(key, "cancelled")
         self.assertEqual((job["captures_read"], job["output_id"]), (1, key))
         record = self.repo.read("photos", key)
         self.assertFalse(record["complete"])
         self.assertIsNone(record["calibration_id"])
         self.assertFalse((self.repo.path("photos", key) / ".pair").exists())
-        self.assertFalse(self.check_resource(key, "photo", "femto-bolt", 1)["complete"])
+        self.assertFalse(self.check_resource(key, "photo", "站姿 1", 1)["complete"])
 
     def test_stop_and_save_publishes_both_tracks_and_their_index_together(self):
         publish_calibration(self.repo, "a" * 32, 1)
@@ -171,6 +178,7 @@ class RigMediaJobs(RigHttpCase):
                 release.set()
             job = self.finish(key)
         self.assertEqual((job["captures_read"], job["output_id"], job["calibration_id"]), (1, key, "a" * 32))
+        self.assertEqual(job["filename"], "walk_dual_720p_NFOV_UNBINNED_15fps-" + key[:8])
         self.assertEqual(self.client.get(url + "/rig-preview?include_rgb=true").status_code, 404)
         folder = self.repo.path("recordings", key)
         self.assertEqual({p.name for p in folder.iterdir()}, {"manifest.json", "a.mkv", "b.mkv", "pairs.jsonl"})

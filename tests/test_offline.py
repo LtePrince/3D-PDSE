@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from pdse.cli.main import main
@@ -182,6 +182,25 @@ class OfflineTests(unittest.TestCase):
             code = main(["offline", str(self.input), "-o", str(self.output), "--model", str(self.weights)])
         self.assertEqual(code, 1)
         self.assertIn("SDK failed", stderr.getvalue())
+        self.assertFalse(self.output.exists())
+
+    def test_cli_passes_fusion_strategy_without_changing_single_camera_output(self):
+        self.assertEqual(self.config.fusion_strategy, "kinematic")
+        for extra, strategy in (([], "kinematic"), (["--fusion-strategy", "confidence"], "confidence")):
+            output = self.root / (strategy + ".json")
+            args = ["offline", str(self.input), "-o", str(output), "--model", str(self.weights)]
+            with patch("pdse.cli.main.analyze_recording", wraps=analyze_recording) as run, redirect_stdout(io.StringIO()):
+                self.assertEqual(main(args + extra), 0)
+            self.assertEqual(run.call_args.args[2].fusion_strategy, strategy)
+            self.assertEqual(json.loads(output.read_text())["processing"],
+                             {"stage": "model_output", "project_postprocessing": []})
+
+    def test_invalid_fusion_strategy_is_rejected_before_inference(self):
+        with self.assertRaisesRegex(ValueError, "fusion strategy"):
+            OfflineConfig(self.config.model, fusion_strategy="unknown")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            main(["offline", str(self.input), "-o", str(self.output), "--fusion-strategy", "unknown"])
+        self.assertEqual(error.exception.code, 2)
         self.assertFalse(self.output.exists())
 
 

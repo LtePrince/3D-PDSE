@@ -224,7 +224,7 @@ class RigJob:
     def __init__(self, library, key, kind, options):
         self.repository = library.rigs
         self.operation: RigCommand = RIG_COMMANDS[kind](self.repository, options)
-        self.output = self.repository.path(self.operation.collection, key)
+        self.output = self.repository.destination(self.operation.collection, key, options)
         self.key = key
         self.staging = None
 

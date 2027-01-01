@@ -11,6 +11,8 @@ from pdse.runtime.offline import analyze_recording
 from pdse.inputs.cameras.config import CameraConfig
 from pdse.inputs.cameras.factory import create_camera
 from pdse.types.config import K4ABTConfig, OfflineConfig
+from pdse.utils.storage.mask_resources import mask_group
+from pdse.utils.storage.rigs import media_collection
 
 
 @unittest.skipUnless(os.environ.get("PDSE_TEST_RECORDING"), "Set PDSE_TEST_RECORDING inside the SDK container")
@@ -26,6 +28,22 @@ class SDKIntegrationTests(unittest.TestCase):
                 Path(os.environ["PDSE_TEST_RECORDING"]), output, OfflineConfig(model, max_frames=5),
             )
             result = json.loads(output.read_text())
+            if media_collection(Path(os.environ["PDSE_TEST_RECORDING"]).resolve()):
+                self.assertEqual(result["camera_mode"], "dual")
+                self.assertEqual(result["rig"]["reference_camera"], "a")
+                secondary, _ = mask_group(summary["masks_b_path"], verify=True)
+                self.assertEqual(secondary["camera"], "b")
+                self.assertEqual(len(secondary["frames"]), len(result["frames"]))
+                for i, (pair, mask) in enumerate(zip(result["frames"], secondary["frames"]), 1):
+                    self.assertEqual(pair["pair_index"], i)
+                    self.assertEqual(pair["frame_id"], pair["views"]["a"]["frame_id"])
+                    self.assertEqual(mask["frame_id"], pair["views"]["b"]["frame_id"])
+                    self.assertEqual(mask["body_ids"], [b["body_id"] for b in pair["views"]["b"]["bodies"]])
+                    matches = pair["association"]["bodies"]
+                    self.assertEqual([m["body_id_a"] for m in matches], [b["body_id"] for b in pair["bodies"]])
+                    for match in matches:
+                        if match["status"] == "matched":
+                            self.assertIn(match["body_id_b"], mask["body_ids"])
             masks_directory = Path(summary["masks_path"])
             masks = json.loads((masks_directory / "index.json").read_text())
             self.assertEqual(masks["summary"]["status"], "completed")

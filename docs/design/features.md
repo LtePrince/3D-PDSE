@@ -48,7 +48,7 @@ Current analysis accepts complete photo groups or compatible recordings with the
 - Offline research: repeat analysis and compare results for images, videos, and RGBD recordings.
 - Integration and demonstration: provide synchronized images, keypoints, skeletons, and analysis results to the visualization frontend.
 
-Pose inference and back analysis each consume one input. Dual-camera sequences have a separate calibration workflow. Keypoint inference retains every SDK-returned body and its session-scoped tracking ID; VisualPanel can select between returned bodies. Back-surface analysis requires exactly one unambiguous tracked person in a back-facing photo. Cross-session identity, multi-person surface analysis, and explicit loss/redetection trajectory analysis are not implemented. Multi-camera body fitting, cross-camera person association and scene localization remain planned.
+Pose inference and back analysis each consume one input. Dual-camera sequences have a separate calibration workflow. Keypoint inference retains every SDK-returned body and its session-scoped tracking ID; VisualPanel can select between returned bodies. Back-surface analysis requires exactly one unambiguous tracked person in a back-facing photo. Cross-session identity, multi-person surface analysis, and explicit loss/redetection trajectory analysis are not implemented. Calibrated sessions support cross-camera association within each synchronized pair. Multi-view surface fitting and scene localization remain planned.
 
 ## 3. Core Features
 
@@ -173,7 +173,17 @@ For verification, submit a saved `capture_id`, a one-based `pair_index` and a co
 
 In **RGBD recording → Dual**, use the two wired cameras for a subject after closing preview in Calibration. A video records both original RGBD MKVs and a separate index of synchronized frame pairs. A photo sequence saves one complete RGBD folder per side for each accepted pair. Both workflows show the paired RGB preview, count pairs and use the shared job slot. Stopping video requests a flush and playback check. Stopping photos preserves complete pairs.
 
-The recording name is a display label. PDSE keeps sessions under `videos/<id>/` and `photos/<id>/`, separate from calibration sequences. Resources shows each session as one **DUAL** entry in the corresponding media list. Downloads and confirmed deletions include both cameras, the manifest and all pair metadata. The manifest references the newest matching calibration at job start or records `null` if none matches. Matching checks camera order, serials and factory calibration IDs, including color and depth modes. Raw streams retain their original camera frames and timestamps. See the [recording guide](../../README.md#record-a-subject-with-two-cameras).
+PDSE uses descriptive session names under `videos/` and `photos/`. The manifest retains the full session ID. Resources shows each session as one **DUAL** entry in the corresponding media list. Downloads and confirmed deletions include both cameras, the manifest and all pair metadata. The manifest references the newest matching calibration at job start or records `null` if none matches. Matching checks camera order, serials and factory calibration IDs, including color and depth modes. Raw streams retain their original camera frames and timestamps. See the [recording guide](../../README.md#record-a-subject-with-two-cameras).
+
+### 3.10 Dual-camera keypoints
+
+Select a calibrated **DUAL** session in the existing inference list. The linked calibration must match the ordered devices and their factory calibration identifiers. The frame limit counts synchronized pairs. Each camera has a separate K4ABT tracker and depth-aligned mask group.
+
+PDSE transforms B’s joints and orientations into A’s depth coordinates and matches people using reliable torso joints in both views. Only mutual, unambiguous matches contribute B joints. Ambiguous and unmatched A bodies retain their observations. B-only bodies remain in the raw B results. The viewer keeps the origin at A and aligns the joints and grid to the embedded floor when available.
+
+The default `kinematic` strategy weights torso joints by confidence and selects a source for the head and each limb using confidence and bone length consistency. Each photo pair is independent. For video, dynamic programming also considers velocity, acceleration and source changes within each continuous segment. A segment ends if a match is lost or ambiguous, either tracking ID changes, or A’s timestamp stops increasing or advances by more than 500 ms. The `confidence` baseline weights each joint independently in each pair. Select it with `--fusion-strategy confidence` or the HTTP `fusion_strategy` field. Single-camera inference is unchanged.
+
+The JSON records the strategy in `processing.fusion_strategy`. The primary result keeps A’s frame, timestamp, body order and IDs. Each pair preserves both raw observations in `views` and reports matches and joint sources in `association.bodies`. Matched `kinematic` entries add `chain_sources` and `uncertain_chains`. These diagnostics describe source selection and uncertainty. Accuracy evaluation requires independent reference data. See [dual-camera keypoint inference](../../README.md#dual-camera-keypoint-inference).
 
 ## 4. Execution and Invocation
 

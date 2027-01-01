@@ -131,6 +131,9 @@ def prepare_skeleton(
                   body_id=observation.body_id, status=observation.status)
     if isinstance(data.get("calibration"), dict):
         source["camera_calibration_id"] = data["calibration"].get("id")
+    if data.get("camera_mode") == "dual":
+        selected = next(f for f in data["frames"] if f["frame_id"] == observation.frame_id)
+        source.update(camera_mode="dual", rig=data.get("rig"), pair_index=selected.get("pair_index"))
     raw = {"joint_names": data["joint_names"], "bone_list": data.get("bone_list"),
            "coordinates": data["coordinates"], "joint_positions": observation.positions_mm,
            "joint_confidences": observation.confidences, "joint_validity": observation.validity}

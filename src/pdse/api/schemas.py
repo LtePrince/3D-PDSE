@@ -5,6 +5,7 @@ from typing import Literal, Optional
 
 from pdse.inputs.cameras.config import CameraConfig, RigCaptureConfig
 from pdse.types.config import SKELGender, SKELVersion
+from pdse.utils.constants.fusion_configs import DEFAULT_FUSION_STRATEGY, FusionStrategy
 
 
 class FileAction(BaseModel):
@@ -32,6 +33,7 @@ class InferenceRequest(BaseModel):
     gpu_index: int = Field(default=0, ge=0)
     timeout_ms: int = Field(default=60000, ge=1000)
     max_frames: int = Field(default=0, ge=0)
+    fusion_strategy: FusionStrategy = DEFAULT_FUSION_STRATEGY
 
 
 class RecordingRequest(BaseModel):

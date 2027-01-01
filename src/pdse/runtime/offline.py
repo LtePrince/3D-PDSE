@@ -14,6 +14,7 @@ from pdse.types.config import OfflineConfig
 from pdse.utils.storage.calibrations import list_calibrations
 from pdse.utils.storage.results import ResultWriter
 from pdse.utils.storage.masks import MasksWriter, masks_destination
+from pdse.utils.storage.rigs import media_collection
 
 
 def analyze_recording(
@@ -35,6 +36,9 @@ def analyze_recording(
 
     resource_root = destination.parent.parent if destination.parent.name == "json" else destination.parent
     masks_path = config.masks_output or masks_destination(resource_root / "masks", source_path)
+    if media_collection(source_path):
+        from pdse.runtime.rig_inference import analyze_rig
+        return analyze_rig(source_path, destination, masks_path, config, progress)
     references = list_calibrations(config.floor_calibration_dir or resource_root / "calibrations")
     # Freeze once before inference. Later calibrations cannot change this result's reference.
     floor_reference = ({**references[0], "selection": "latest_at_inference", "application": "preview"}

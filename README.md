@@ -6,7 +6,7 @@ An independent RGBD analysis core, CLI, and FastAPI service for [3D-VisualPanel]
 
 - Femto Bolt RGBD recording and interval photography with a shared RGB preview.
 - [Dual-camera capture and calibration](#dual-camera-capture-and-calibration) for two wired Femto Bolts on one host, including live RGB and aligned point-cloud previews, synchronized RGBD photo pairs, a printable ChArUco target, extrinsics and point-cloud overlap checks.
-- Offline K4ABT CPU/CUDA inference on compatible MKV recordings and complete RGBD photo folders, producing keypoint JSON and separate lossless body masks.
+- Offline K4ABT CPU/CUDA inference on compatible MKV recordings, RGBD photo folders and [calibrated dual-camera sessions](#dual-camera-keypoint-inference). Two-camera inference associates people and fuses joints in the master depth frame.
 - IMU-assisted floor calibration with saved camera-pose references.
 - Single-photo back-surface analysis: calibrated point clouds, surface contours, and an estimated spinal surface line.
 - Resource upload/download/deletion, serialized jobs, cancellation, and SSE progress.
@@ -175,6 +175,25 @@ Use `--device cpu` for CPU inference. The same command accepts a complete `outpu
 
 Use `pdse offline --help` for model, timeout, GPU index, capture limit, and output options. Offline inference uses the normal Microsoft SDK environment and requires no connected camera.
 
+### Dual-camera keypoint inference
+
+Select a **DUAL** session in VisualPanel’s existing inference list or supply its whole directory to `pdse offline`. The session must have a linked calibration that matches both devices and stream modes. Use the normal Microsoft SDK environment with the `rig` dependencies. Calibration and capture do not need to run again.
+
+```bash
+pdse offline outputs/videos/walk_dual_1080p_NFOV_UNBINNED_15fps-12345678 \
+  --output outputs/json/walk-keypoints.json --device cuda --max-frames 30
+```
+
+Replace the example path with the session on disk. The limit counts synchronized pairs and can be omitted. The same command accepts `outputs/photos/<session>`. Keep results outside the session. The panel and HTTP service support keypoint JSON up to 50 MB. A long recording or several people can require a smaller pair limit.
+
+The default `kinematic` strategy combines torso joints by confidence. For each matched person it selects A, B or a blend separately for the head and each limb, using joint confidence and bone length consistency. Photo pairs are independent, even in an interval series. For video, the solver also considers motion and source changes over consecutive matches of the same two tracking IDs. A missing or ambiguous match, a change in either ID, or an A timestamp that fails to advance or jumps more than 500 ms starts a new segment.
+
+For a per-joint confidence baseline, rerun the same input and pair limit with `--fusion-strategy confidence` and a different output filename. For `POST /api/v1/jobs/inference`, send the session path from the resource list and optionally set `"fusion_strategy": "confidence"` or `"fusion_strategy": "kinematic"`. Progress counts synchronized pairs. This option has no effect on single-camera inference.
+
+Two K4ABT trackers produce one keypoint JSON and two lossless mask groups, one per camera. The second mask directory has the suffix `-b`. The fused joints use the master camera’s depth coordinates. The viewer keeps the master camera at the origin and aligns the joints and grid to the embedded floor when available. Use A’s original frame and body IDs when fitting a skeleton. This stage fuses SDK keypoints only. It does not fit a mesh to depth data or impose foot contact.
+
+Check `processing.fusion_strategy` and `summary.pairs_with_matches` in the JSON. Each frame preserves the raw observations in `views.a` and `views.b`. Ambiguous or unmatched A bodies keep their original joints. B-only bodies remain in `views.b`. Under `frames[].association.bodies[]`, matched `kinematic` entries add `chain_sources` (`a`, `b` or `both`) and `uncertain_chains`. Joints beyond an uncertain chain’s anchor have at most low confidence. Match counts describe coverage. Measuring accuracy requires independent reference data.
+
 ### Single-frame SKEL fitting
 
 Use an existing `pdse.keypoints.v1` result from a photo or recording. Inside the container, replace the example path and IDs with values from the JSON. A recording requires a recorded `frame_id`. A frame with multiple people requires a `body_id`. Both may be omitted for a single-person photo.
@@ -285,7 +304,7 @@ See the [VisualPanel guide](https://github.com/LtePrince/3D-VisualPanel) for acq
 
 ### Dual-camera capture and calibration
 
-Use **Calibration → Dual camera** in VisualPanel to check frame pairing, capture a board sequence, estimate camera extrinsics and inspect the aligned point clouds alongside both RGB feeds. Quantitative point-cloud overlap checks are available through the PDSE API. The workflow runs independently of the single-camera floor session, K4ABT and SKEL. Use **RGBD recording → Dual** for recordings or photos of a subject. Multi-view body fitting remains future work.
+Use **Calibration → Dual camera** in VisualPanel to check frame pairing, capture a board sequence, estimate camera extrinsics and inspect the aligned point clouds alongside both RGB feeds. Quantitative point-cloud overlap checks are available through the PDSE API. The workflow runs independently of the single-camera floor session, K4ABT and SKEL. Use **RGBD recording → Dual** for recordings or photos of a subject. Run [dual-camera inference](#dual-camera-keypoint-inference) on the recorded session to fuse keypoints.
 
 #### Update an existing container
 
@@ -355,14 +374,14 @@ The API accepts `POST /api/v1/jobs/rig-recording` with `duration` (1–3600 seco
 
 | Output under `outputs/` | Contents |
 | --- | --- |
-| `videos/<id>/` | `a.mkv`, `b.mkv`, `pairs.jsonl` and `manifest.json` |
-| `photos/<id>/` | `manifest.json` plus `0001/pair.json`, `0001/a/`, `0001/b/` and subsequent numbered pairs |
+| `videos/<name>_dual_<color>_<depth>_<fps>fps-<id8>/` | `a.mkv`, `b.mkv`, `pairs.jsonl` and `manifest.json` |
+| `photos/<name>_dual_<color>_<depth>-<id8>/` | `manifest.json` plus `0001/pair.json`, `0001/a/`, `0001/b/` and subsequent numbered pairs |
 
 Each MKV stores every SDK capture read from that camera. Use the index to find matching frames across the two tracks. The same frame number can refer to different times after a dropped frame. Only complete synchronized matches enter the index. A recording requires at least one match and successful playback checks on both closed files. If validation fails after data was recorded, check the job error for a private recovery path under `.jobs/`. These files are unverified.
 
-In **Resources**, each session appears once under **RGBD videos** or **RGBD photos** with a **DUAL** badge. The count refers to synchronized pairs. You can hide and restore the row, download the session as a ZIP, or confirm deletion of the entire session. The single-camera input selectors exclude these groups. You can still pass one MKV or one RGBD photo directory to the offline CLI.
+In **Resources**, each session appears once under **RGBD videos** or **RGBD photos** with a **DUAL** badge. The count refers to synchronized pairs. You can hide and restore the row, download the session as a ZIP, or confirm deletion of the entire session. Inference accepts the full session and resolves the linked calibration automatically. The single-photo back-surface workflow still takes a single-camera source.
 
-PDSE leaves existing sessions in place. To move older sessions manually, move each complete directory from `rigs/recordings/<id>/` to `videos/<id>/` or from `rigs/photos/<id>/` to `photos/<id>/`. Keep the ID unchanged and skip any destination that already exists. Board sequences stay under `rigs/captures/`.
+The 32-character session ID in the manifest remains the rig API identifier. Board sequences stay under `rigs/captures/`.
 
 #### Capture a board sequence through the API
 
@@ -480,6 +499,8 @@ PDSE_TEST_RECORDING=/workspace/3D-PDSE/outputs/videos/recording.mkv \
 PDSE_TEST_DEVICE=cuda \
 python3 -m unittest discover -s tests -p test_sdk_integration.py -v
 ```
+
+For a dual-camera replay test, set `PDSE_TEST_RECORDING` to the whole calibrated session directory instead of a single MKV. The test processes up to five pairs, checks both native mask groups and verifies that A body IDs and pair references agree with the fused result. It writes only to a temporary directory.
 
 With the API stopped and both cameras connected to the sync hub, this optional test uses indices 0 and 1 and stores one temporary RGBD pair. Run it from the container.
 

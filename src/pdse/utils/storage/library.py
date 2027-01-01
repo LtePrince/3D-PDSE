@@ -10,7 +10,7 @@ from pdse.utils.storage.mask_resources import delete_mask_group, mask_group
 from pdse.utils.storage.permissions import create_output_directory
 from pdse.utils.storage.photos import PHOTO_FILES, photo_metadata
 from pdse.utils.storage.rig_resources import delete_rig_group, rig_group
-from pdse.utils.storage.rigs import MEDIA_FOLDERS, RECORDINGS, RigRepository, media_collection
+from pdse.utils.storage.rigs import RECORDINGS, RigRepository, media_collection
 
 
 RESOURCE_DIRECTORIES = ("json", "videos", "photos", "masks", "calibrations", "analyses", "skeletons", "rigs", ".jobs")
@@ -41,14 +41,8 @@ class ResourceLibrary:
     def _check_allowed(self, path, *, allow_dual=False):
         if any(media_collection(parent) for parent in path.parents):
             raise ValueError("Manage both cameras together by selecting the dual-camera session folder")
-        collection = media_collection(path)
-        if collection:
-            if not allow_dual:
-                raise ValueError("A dual-camera session cannot be used as a single-camera input")
-            # Legacy sessions may be on read-only mounts. Only the exact group under
-            # the selected library can pass the otherwise private rigs boundary.
-            if path.parent == self.root / "rigs" / collection:
-                return
+        if not allow_dual and media_collection(path):
+            raise ValueError("A dual-camera session cannot be used as a single-camera input")
         for root in self.allowed_roots:
             try:
                 relative = path.relative_to(root)
@@ -97,7 +91,7 @@ class ResourceLibrary:
             item.update(camera_mode="dual", kind="video" if collection == RECORDINGS else "photo", size=0)
             try:
                 record, files = rig_group(path)
-                item.update(name=record["name"], frames=record["count"], modified=record["created"],
+                item.update(session_id=record["id"], frames=record["count"], modified=record["created"],
                             size=sum(file.stat().st_size for file in files), complete=record["complete"],
                             serial_a=record["serial_a"], serial_b=record["serial_b"],
                             calibration_id=record["calibration_id"])
@@ -111,6 +105,8 @@ class ResourceLibrary:
                     self._cache[key] = {"frames": len(data["frames"]), "joints": len(data["joint_names"]),
                                         "input_type": data.get("input_type", "rgbd_recording"),
                                         "source_file": data.get("source_file") if isinstance(data.get("source_file"), str) else None}
+                    if data.get("camera_mode") == "dual" and isinstance(data.get("rig"), dict):
+                        self._cache[key].update(camera_mode="dual", rig=data["rig"])
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     self._cache[key] = {"valid": False, "error": str(error)}
             item.update(self._cache[key])
@@ -122,6 +118,8 @@ class ResourceLibrary:
                             frames=len(data["frames"]), mask_status=data["summary"]["status"],
                             input_type=data.get("input_type"), source_file=data.get("source_file"),
                             keypoints_file=data.get("keypoints_file"))
+                if data.get("camera_mode") == "dual":
+                    item.update(camera_mode="dual", camera=data.get("camera"))
             except (OSError, ValueError) as error:
                 item.update(valid=False, error=str(error))
         elif item["kind"] == "photo":
@@ -141,8 +139,6 @@ class ResourceLibrary:
         paths.extend(p for p in self.folder("videos").iterdir() if p.is_dir() and media_collection(p))
         paths.extend(p for p in self.folder("photos").iterdir() if p.is_dir() and not p.name.startswith("."))
         paths.extend(p for p in self.folder("masks").iterdir() if p.is_dir() and not p.name.startswith("."))
-        for collection in MEDIA_FOLDERS:
-            paths.extend(self.rigs.legacy_media(collection))
         items = [self.inspect(p) for p in paths if not p.is_symlink()]
         return sorted(items, key=lambda p: (-p["modified"], p["name"]))
 
@@ -174,7 +170,7 @@ class ResourceLibrary:
     @staticmethod
     def json_snapshot(path):
         if path.stat().st_size > MAX_JSON_BYTES:
-            raise ValueError("JSON exceeds the 50 MB viewer limit")
+            raise ValueError("JSON exceeds the 50 MB viewer limit. Use a smaller frame limit for inference.")
         raw = path.read_bytes()
         data = json.loads(raw)
         if not isinstance(data, dict) or not isinstance(data.get("frames"), list) or not isinstance(data.get("joint_names"), list) or not isinstance(data.get("bone_list"), list):

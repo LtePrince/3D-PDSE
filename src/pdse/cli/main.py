@@ -9,20 +9,23 @@ from pdse.cli.skeleton import add_skeleton_arguments
 from pdse.runtime import skeleton
 from pdse.runtime.offline import analyze_recording
 from pdse.types.config import K4ABTConfig, OfflineConfig
+from pdse.utils.constants.fusion_configs import DEFAULT_FUSION_STRATEGY, FUSION_STRATEGIES
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pdse", description="RGBD photo and recording keypoint analysis")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
-    offline = commands.add_parser("offline", help="Analyze an RGBD photo folder or K4A-compatible MKV")
-    offline.add_argument("input", type=Path, help="RGBD photo folder or MKV with depth, IR and calibration")
+    offline = commands.add_parser("offline", help="Analyze an RGBD photo, MKV or synchronized dual-camera session")
+    offline.add_argument("input", type=Path, help="RGBD photo folder, MKV or calibrated dual-camera session directory")
     offline.add_argument("-o", "--output", type=Path, required=True, help="Output keypoint JSON")
     offline.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     offline.add_argument("--model", type=Path, default=Path("/usr/bin/dnn_model_2_0_op11.onnx"))
     offline.add_argument("--gpu-device-id", type=int, default=0)
     offline.add_argument("--timeout-ms", type=int, default=60000, help="Timeout per SDK enqueue/result call")
-    offline.add_argument("--max-frames", type=int, help="Limit captures read, including captures missing depth")
+    offline.add_argument("--max-frames", type=int, help="Limit single-camera captures or synchronized camera pairs")
+    offline.add_argument("--fusion-strategy", choices=FUSION_STRATEGIES, default=DEFAULT_FUSION_STRATEGY,
+                         help="Joint fusion for dual-camera sessions only (default: %(default)s)")
     offline.add_argument("--overwrite", action="store_true", help="Replace an existing output after successful inference")
     offline.add_argument("--floor-calibration-dir", type=Path,
                          help="Accepted floor references (default: calibrations/ under the output resource root)")
@@ -61,6 +64,7 @@ def main(argv=None) -> int:
             max_frames=args.max_frames, overwrite=args.overwrite,
             floor_calibration_dir=args.floor_calibration_dir,
             masks_output=args.masks_output,
+            fusion_strategy=args.fusion_strategy,
         )
 
         def report(count):
@@ -79,6 +83,9 @@ def main(argv=None) -> int:
     ))
     print("Results saved in {}".format(args.output.resolve()))
     print("Masks saved in {} ({})".format(summary["masks_path"], summary["masks_status"]))
+    if "masks_b_path" in summary:
+        print("Camera B masks saved in {}".format(summary["masks_b_path"]))
+        print("Matched {} bodies in {} pairs.".format(summary["matched_bodies"], summary["pairs_with_matches"]))
     return 0
 
 

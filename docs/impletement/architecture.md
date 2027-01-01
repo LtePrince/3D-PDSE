@@ -41,13 +41,19 @@ src/pdse/
 │   └── spinal_surface.py          # Surface-evidence candidates and estimated path
 ├── pipeline/
 │   ├── rig.py                    # Extrinsic calibration and independent overlap checks
+│   ├── rig_fusion.py             # Cross-camera association, tracks and strategy selection
+│   ├── fusion/
+│   │   ├── base.py               # Matched observations and BodyFusion protocol
+│   │   ├── confidence.py         # Per-joint weighting and quaternion blending
+│   │   └── kinematic.py          # Chain candidates and temporal source selection
 │   ├── keypoints_to_skeleton.py   # Select one observation, fit and publish
 │   ├── skel_shape_optimization.py # Bounded shape estimation from segment lengths
 │   ├── skel_pose_initialization.py # Torso alignment and limb inverse kinematics
 │   ├── skel_pose_optimization.py  # Robust losses and staged pose optimization
 │   └── back_surface.py            # Explicit four-stage photo workflow
 ├── runtime/
-│   ├── offline.py                 # Photo/MKV -> one prediction -> JSON and masks
+│   ├── offline.py                 # Dispatch single and paired inputs
+│   ├── rig_inference.py           # Synchronized K4ABT inference and publication
 │   ├── jobs.py                    # Serialized tasks, processes and job events
 │   ├── workers.py                 # Shared environment and Orbbec worker commands
 │   ├── camera_discovery.py        # Isolated Orbbec SDK enumeration and serial numbers
@@ -64,6 +70,7 @@ src/pdse/
 ├── utils/
 │   ├── constants/
 │   │   ├── analysis_configs.py    # Joint names and geometric tolerances
+│   │   ├── fusion_configs.py      # Strategies, association gates, chains and costs
 │   │   └── error.py               # Posture error and unavailability codes
 │   ├── adapters/k4a/
 │   │   ├── _native.py             # Native reads, capture advance and owned copies
@@ -128,7 +135,7 @@ These are design locations, not existing modules or a requirement to create plac
 | General analysis | `analysis/angles.py`, `curvature.py`, `motion.py`, and `statistics.py` for declared pose/motion metrics |
 | Shared orchestration | `pipeline/analyzer.py`, `pipeline/config.py`, and explicit RGB/RGBD workflows when shared composition is needed |
 | Real-time runtime | `runtime/realtime.py` and session lifecycle modules for bounded acquisition/inference scheduling |
-| Supporting functions | Additional geometry utilities, temporal filtering, association and completion under `utils/processing`, and generated previews/annotations under `utils/rendering` as introduced |
+| Supporting functions | Additional geometry utilities, reusable filters and joint mapping helpers under `utils/processing`, and generated previews/annotations under `utils/rendering` as introduced |
 | API organization | Separate `api/routes/` modules when route splitting is warranted; capability discovery expands only with supported backend behavior |
 
 ## Module Responsibilities
@@ -192,7 +199,7 @@ Preview and direct capture require distinct `master_index` and `subordinate_inde
 
 `runtime/rig_capture.py` opens the subordinate before the master through the existing camera factory. Each adapter owns an independent SDK handle. Both use the isolated Orbbec wrapper, matching image modes and manual exposure. A preview-only session lasts up to 600 seconds and publishes no sequence. A single atomic command changes it to capture in the same process. Capture starts with fresh frames. The matcher holds at most one pending frame per side. When the corrected depth gap is at least half a frame but less than one second, preview tries one more frame from the lagging camera before displaying the result. Each displayed candidate consumes both frames, including unsynchronized RGB previews. During capture it drops the older frame on a depth timestamp mismatch and times out after ten seconds without a match. A saved pair requires complete RGB, depth and IR, increasing depth times and synchronized colors.
 
-`RecordRig` and `PhotographRig` reuse the camera command lifecycle, paired RGB preview and ordered device checks. The photo command reuses the paired photo writer. Only board sessions request live cloud projection. Both media commands associate the newest compatible calibration as of job creation using the verified serials and factory calibration IDs. `calibration_id` can be null. They publish `pdse.rig-recording.v1` and `pdse.rig-photo.v1` manifests under `videos/<id>/` and `photos/<id>/`. The display name never determines a filesystem path.
+`RecordRig` and `PhotographRig` reuse the camera command lifecycle, paired RGB preview and ordered device checks. The photo command reuses the paired photo writer. Only board sessions request live cloud projection. Both media commands associate the newest compatible calibration as of job creation using the verified serials and factory calibration IDs. `calibration_id` can be null. They publish `pdse.rig-recording.v1` and `pdse.rig-photo.v1` manifests in [named directories](../../README.md#record-a-subject-with-two-cameras) under `videos/` and `photos/`. Each retains its 32-character logical ID.
 
 `runtime/rig_recording.py` arms both MKV writers before the first SDK read. Each writer retains all of its own reads. The strict matcher streams one JSON line per accepted pair to `pairs.jsonl`. Each one-based `index` carries separate `a` and `b` entries with zero-based `frame_id`, depth/IR `timestamp_usec` and `color_timestamp_usec`, plus signed `skew_us` and `color_skew_us`. `captures_read` counts accepted pairs. The live recording view publishes synchronized RGB and timing without point-cloud projection.
 
@@ -246,7 +253,9 @@ Estimated skeletal structures and research measurements retain their definitions
 
 ### Pipeline and Runtime
 
-Current offline inference is organized directly in `runtime/offline.py`: photo/MKV input → concrete `K4ABTModel` → keypoint and mask writers from one prediction. Current surface analysis is `runtime/analysis.py` → `pipeline/back_surface.py` → depth-projection adapter and the three `analysis` modules → per-stage storage. The photo workflow can be called independently of HTTP. A general `pipeline/analyzer.py` and explicit RGB/RGBD compositions remain future extensions, introduced only when reuse requires them.
+`runtime/offline.py` runs single-camera photos and MKVs through `K4ABTModel` and writes the keypoints and masks. It dispatches paired inputs to `runtime/rig_inference.py`, which manages the two trackers, progress and output publication. `pipeline/rig_fusion.py` associates people within each pair and delegates matched observations to a [fusion strategy](#synchronized-k4abt-inference).
+
+Current surface analysis is `runtime/analysis.py` → `pipeline/back_surface.py` → depth-projection adapter and the three `analysis` modules → per-stage storage. The photo workflow can be called independently of HTTP. A general `pipeline/analyzer.py` and explicit RGB/RGBD compositions remain future extensions, introduced only when reuse requires them.
 
 `runtime/skeleton.py` delegates to `pipeline/keypoints_to_skeleton.py`. `prepare_skeleton` hashes and parses the same keypoint bytes, then checks the `pdse.keypoints.v1` source, `k4abt-32-v1.1` joint names, raw depth-camera coordinates, IDs and timestamp. Only `detected` or `partial` frames qualify. The selected body needs finite positions, integer confidence values (0–3) and boolean validity flags for all 32 joints. The result preserves optional WXYZ orientations and the floor calibration snapshot for display. The CLI requires a frame ID for recordings and a tracking ID for multiple bodies. `prepare_skeleton` validates the mapping and joint constraints before the fit loads PyTorch or model weights. It reads only the saved keypoints.
 
@@ -321,11 +330,28 @@ The CLI and FastAPI both support RGBD photo and MKV inference with masks. Both c
 
 Single-frame posture measurements are available through Python and FastAPI. RGB-only inference, real-time analysis, video surface fusion, multi-frame fitting and motion metrics remain planned.
 
+### Synchronized K4ABT inference
+
+`inputs/rig.py` verifies the recorded calibration ID and ordered devices. It reads numbered photos or streams the two MKV tracks by their separate capture IDs from the validated pair index. Playback clocks can have different origins. Each track must maintain a fixed offset from its original depth, IR and color timestamps.
+
+`runtime/rig_inference.py` runs a tracker per lens. The camera A frame remains the primary observation. A single photo pair uses `rgbd_photo`. A sequence uses the multi-frame `rgbd_recording` contract and keeps the original kind in `rig.media_kind`. Only a validated A floor from the linked calibration becomes a floor reference. Each pair records the original bodies, live and playback timestamps, pair index, corrected depth skew, association and per-joint sources. The two native mask groups retain their own body ID order. The HTTP worker stages both groups and the result privately. The service validates their correspondence, checks cancellation and publishes the JSON last.
+
+`pipeline/rig_fusion.py` transforms B points by R and t in millimetres and left-composes R with valid WXYZ orientations. Association requires three or more reliable shared torso anchors. The median distance must be within 150 mm and each person must be the other's nearest candidate with at least 60 mm separation from alternatives. Association does not require equal tracking IDs. Ambiguous or unmatched A bodies retain their original observations. The two raw body lists stay in `frames[].views`, including B-only people in `views.b`.
+
+The CLI `--fusion-strategy` and HTTP `fusion_strategy` field populate `OfflineConfig.fusion_strategy`. Dual-camera results record the choice in `processing.fusion_strategy`. Single-camera inference is unchanged. `utils/constants/fusion_configs.py` defines the choices, thresholds, chains and costs. Both strategies implement `BodyFusion.apply` from `pipeline/fusion/base.py` and write output joints and diagnostics separately from the source observations.
+
+- **`confidence` baseline.** `pipeline/fusion/confidence.py` processes each pair independently. Medium and high confidence have weights 1 and 2. Reliable B joints can fill low or missing A observations. If two reliable positions disagree by more than 150 mm, A wins. Otherwise the solver weights their positions and blends compatible orientations.
+- **`kinematic` default.** `pipeline/fusion/kinematic.py` uses the same rule for torso joints. For the head and each limb, it evaluates A, B and a blend relative to the neck, shoulder or hip anchor. A blend uses one pair of weights for the whole chain and requires at least medium confidence throughout both views, absolute differences within 150 mm and anchor-relative differences within 100 mm. The solver scores confidence and deviations from median segment lengths estimated from reliable raw observations in the current track. A length deviation over 20% rules out the blend. The selected chain attaches to the fused torso anchor.
+
+Each photo pair forms its own track, including photos in a multi-frame session. For `kinematic` video, the runtime detaches RGBD and mask buffers before accumulating keypoints and metadata. `fuse_sequence` groups consecutive matches by `(body_id_a, body_id_b)`. Missing or ambiguous matches, a change in either ID, a non-increasing A timestamp or a gap above 500 ms break continuity. Second-order dynamic programming selects one source per chain per frame, penalizing relative velocity, acceleration and source changes. The solver can use later observations within the same segment. Results retain A’s frame and body order.
+
+Each `frames[].association.bodies[]` entry reports match status and joint sources. Matched `kinematic` entries add `chain_sources` (`a`, `b`, `both`) and `uncertain_chains`. Weak anchors and inconsistent lengths flag a chain. When views disagree by more than 150 mm, the solver also compares the best full-track costs conditioned on choosing A or B at that frame. A margin below the cost of dropping one joint from medium to low confidence flags the chain as uncertain. Its non-anchor joints receive at most low confidence. These thresholds and costs are engineering settings that require evaluation against independent reference data.
+
 ## Implemented VisualPanel boundary
 
 The optional `api/app.py` and `api/schemas.py` expose file listing/inspection/read/upload/deletion and serialized jobs. `utils/storage/library.py` creates `json`, `videos`, `photos`, `masks`, `calibrations`, `analyses`, `skeletons`, `rigs` and private `.jobs` directories, validates allowed filesystem roots, and performs exact-file operations without storing any browser hiding/reference metadata.
 
-`RigRepository` resolves dual media IDs in the public video and photo directories and falls back to the previous paths under `rigs/`. Opening and listing a library leave existing sessions in place. The library exposes each session as a single resource with `camera_mode=dual`, pair count, ordered serials and optional calibration ID. The resource API accepts only the session root for inspection, ZIP download and deletion. Single-camera jobs reject the group and its members. `rig_resources.py` checks the inventory, verifies the pair index or photo data before export and removal, streams the ZIP in bounded chunks, and deletes only known files.
+`RigRepository` resolves dual media IDs in the public video and photo directories using the short ID suffix and the full manifest ID. The library exposes each session as a single resource with `camera_mode=dual`, pair count, ordered serials and optional calibration ID. The resource API accepts the whole session for inference, master previews, inspection, ZIP download and deletion. It rejects access to individual members. `rig_resources.py` checks the inventory, verifies the pair index or photo data before export and removal, streams the ZIP in bounded chunks, and deletes only known files.
 
 Published resources under `outputs/` use mode `0755` for directories and `0644` for regular files. These modes let host users with access to the parent path read results across the Docker bind mount. Only the owner has write permission. The publication rules exclude the private `.jobs/` directory and its logs, staging data and previews.
 
