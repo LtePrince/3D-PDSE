@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import math
+import re
 from typing import Optional, Tuple
 
 
@@ -28,6 +29,14 @@ def is_keypoint_source(data) -> bool:
 def is_depth_camera(coords) -> bool:
     return (isinstance(coords, dict) and all(coords.get(k) == v for k, v in CAMERA.items())
             and coords.get("scale", "metric") == "metric" and coords.get("orientation_order", "wxyz") == "wxyz")
+
+
+def valid_rig_observation(rig, pair_index) -> bool:
+    return (isinstance(rig, dict) and rig.get("reference_camera") == "a"
+            and rig.get("media_kind") in ("photo", "video")
+            and all(isinstance(rig.get(k), str) and re.fullmatch("[0-9a-f]{32}", rig[k])
+                    for k in ("session_id", "calibration_id"))
+            and type(pair_index) is int and pair_index > 0)
 
 
 def valid_joint_quality(confidences, validity, size) -> bool:
@@ -64,6 +73,7 @@ class SkeletonObservation:
     confidences: Tuple[int, ...]
     validity: Tuple[bool, ...]
     orientations_wxyz: Optional[Tuple[Quaternion, ...]]
+    pair_index: Optional[int] = None
 
 
 @dataclass(frozen=True)

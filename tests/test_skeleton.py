@@ -281,6 +281,7 @@ class SkeletonPipelineTests(unittest.TestCase):
         self.assertEqual((observation.body_id, len(constraints)), (7, 12))
         self.assertEqual(self.source.read_bytes(), self.original)
         result = json.loads((self.output / "result.json").read_text())
+        self.assertEqual(result["fit_strategy"], "keypoints")
         self.assertEqual(result["input"]["keypoints_sha256"], hashlib.sha256(self.original).hexdigest())
         self.assertEqual(result["input"]["timestamp_usec"], 123456)
         self.assertEqual(result["schema_version"], "pdse.skeleton.v2")
@@ -299,6 +300,59 @@ class SkeletonPipelineTests(unittest.TestCase):
         self.assertEqual(result["meshes"], {"skeleton": "skeleton.obj", "skin": "skin.obj"})
         for name in result["meshes"].values():
             self.assertTrue((self.output / name).is_file())
+
+    @patch("pdse.pipeline.keypoints_to_skeleton.fit_observation", return_value=sample_fit())
+    def test_dual_keypoints_use_the_primary_fused_body_and_keep_camera_a_provenance(self, fit):
+        _, expected, _ = prepare_skeleton(self.source)
+        for kind in ("photo", "video"):
+            with self.subTest(kind=kind):
+                data = photo()
+                frame = data["frames"][0]
+                fused = frame["bodies"][0]
+                raw = dict(fused, joint_positions=[[0, 0, 0]] * 32, joint_confidences=[0] * 32)
+                frame.update(pair_index=2, views={
+                    "a": {"frame_id": 91, "timestamp_usec": 123456, "bodies": [raw]},
+                    "b": {"frame_id": 110, "timestamp_usec": 123616, "bodies": [dict(raw, body_id=90)]},
+                })
+                data.update(camera_mode="dual", source_file="offline-session",
+                            rig={"session_id": "1" * 32, "calibration_id": "2" * 32,
+                                 "reference_camera": "a", "media_kind": kind},
+                            processing={"stage": "rig_fusion", "fusion_strategy": "kinematic"})
+                if kind == "video":
+                    data["input_type"] = "rgbd_recording"
+                    data["frames"].insert(0, dict(frame, frame_id=90, pair_index=1, bodies=[raw]))
+                self.source.write_text(json.dumps(data))
+                output = self.output.with_name(kind)
+                fit_skeleton(self.source, output, self.config, frame_id=91, body_id=7, fit_strategy="keypoints")
+                _, observation, constraints = fit.call_args.args
+                self.assertEqual(constraints, expected)
+                self.assertEqual(observation.pair_index, 2)
+                saved = read_skeleton_result(output)
+                self.assertEqual(saved["fit_strategy"], "keypoints")
+                self.assertEqual(saved["input"]["rig"], data["rig"])
+                self.assertEqual(saved["input"]["processing"], data["processing"])
+                self.assertEqual(saved["input"]["pair_index"], 2)
+                self.assertEqual(saved["input"]["frame_id"], 91)
+                self.assertFalse(saved["coordinates"]["floor_applied"])
+                for key in ("joint_positions", "joint_confidences", "joint_validity", "joint_orientations"):
+                    self.assertEqual(saved["observation"][key], fused[key])
+
+    def test_invalid_master_and_unavailable_strategies_stop_before_model_loading(self):
+        with patch.object(SKELModel, "load_model") as load:
+            for strategy in ("local_point_cloud", "depth_point_cloud", "unknown"):
+                with self.assertRaisesRegex(SkeletonFitError, "strategy"):
+                    fit_skeleton(self.source, self.output, self.config, fit_strategy=strategy)
+            data = photo()
+            data.update(camera_mode="dual", rig={"session_id": "1" * 32, "calibration_id": "2" * 32,
+                                                "reference_camera": "a", "media_kind": "photo"})
+            for camera, pair, master in (("b", 1, 91), ("a", 0, 91), ("a", 1, 90)):
+                data["rig"]["reference_camera"] = camera
+                data["frames"][0].update(pair_index=pair, views={"a": {"frame_id": master, "timestamp_usec": 123456}})
+                self.source.write_text(json.dumps(data))
+                with self.assertRaisesRegex(SkeletonFitError, "camera A"):
+                    fit_skeleton(self.source, self.output, self.config)
+            load.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     @patch("pdse.pipeline.keypoints_to_skeleton.fit_observation")
     def test_failed_fit_does_not_publish_or_replace_an_existing_result(self, fit):
@@ -468,11 +522,13 @@ class SkeletonRuntimeTests(unittest.TestCase):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             code = cli_main(["skeleton", str(self.source), "--frame-id", "91", "--body-id", "7",
-                             "--gender", "female", "--version", "1.1.1", "--output", str(self.output)])
+                             "--gender", "female", "--version", "1.1.1", "--fit-strategy", "keypoints",
+                             "--output", str(self.output)])
         self.assertEqual(code, 0)
         _, observation, constraints = fit.call_args.args
         self.assertEqual((observation.frame_id, observation.body_id, len(constraints)), (91, 7, 12))
         info = json.loads(stdout.getvalue())
+        self.assertEqual(info["fit_strategy"], "keypoints")
         self.assertEqual(info["status"], "completed")
         self.assertEqual(Path(info["result"]), self.output / "result.json")
         self.assertTrue((self.output / "result.json").is_file())

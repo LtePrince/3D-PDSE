@@ -92,6 +92,9 @@ class SkeletonJobTests(unittest.TestCase):
             self.assertIsNone(job["skeleton_id"])
             done = self.finish(job)
         self.assertEqual(done["status"], "completed", done)
+        self.assertEqual(done["fit_strategy"], "keypoints")
+        command = workers[0].command
+        self.assertEqual(command[command.index("--fit-strategy") + 1], "keypoints")
         self.assertRegex(done["id"], r"^[0-9a-f]{32}$")
         self.assertEqual(done["skeleton_id"], "photo-skeleton-" + done["id"][:8])
         self.assertEqual(job["filename"], done["skeleton_id"])

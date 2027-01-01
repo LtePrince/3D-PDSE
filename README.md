@@ -198,6 +198,8 @@ Check `processing.fusion_strategy` and `summary.pairs_with_matches` in the JSON.
 
 Use an existing `pdse.keypoints.v1` result from a photo or recording. Inside the container, replace the example path and IDs with values from the JSON. A recording requires a recorded `frame_id`. A frame with multiple people requires a `body_id`. Both may be omitted for a single-person photo.
 
+Single- and dual-camera inputs use the same single-frame solver. For dual results, select the fused person in `frames[].bodies` using camera A’s recorded `frame_id` and `body_id`. The solver reads the saved keypoints directly, without repeating fusion or loading point clouds. The fit retains `input.rig`, `input.pair_index` and the embedded floor reference for preview.
+
 The pipeline checks the observation before loading SKEL. It requires at least eight of twelve limb positions, including both hips, both shoulders, one knee and one elbow. A reliable head center adds a thirteenth position. Each position requires a valid flag and confidence of at least 2. Additional keypoints and optional SDK orientations can supply angular constraints.
 
 For a fit, obtain trusted weights from the [SKEL download page](https://skel.is.tue.mpg.de/download) under the applicable license. Place the template files under `models/skel/` in the PDSE checkout. Git ignores this directory and the Docker build context excludes it. The running container can read the files immediately through the existing project mount.
@@ -222,19 +224,19 @@ Inside the GPU container, choose the template and version explicitly and specify
 INPUT=outputs/json/photo-keypoints.json
 python3 -B -m pdse skeleton "$INPUT" \
   --frame-id 91 --body-id 1 \
-  --gender female --version 1.1.1 \
+  --fit-strategy keypoints --gender female --version 1.1.1 \
   --output outputs/skeletons/photo-91-body-1
 ```
 
-The CLI defaults to `models/skel/v<version>` and accepts a trusted directory override via `--model-dir`. The same options are available through `python3 -B -m pdse.runtime.skeleton`.
+The default and only supported fit strategy is `keypoints`. The CLI defaults to `models/skel/v<version>` and accepts a trusted directory override via `--model-dir`. The same options are available through `python3 -B -m pdse.runtime.skeleton`.
 
-The CLI arguments and HTTP request fields are unchanged. PDSE automatically estimates ten shape coefficients (`betas`) from limb lengths, hip width and less heavily weighted shoulder and torso measurements. The normal range is [−2, 2]. A reliable path from the hip midpoint through the navel, chest and neck to the head adds the `spine_to_head` measurement and allows [−3, 3]. No height or weight input is required. If too few reliable segments remain or estimation fails, the fit uses the selected template with zero coefficients and records the reason in `shape.reason`.
+PDSE automatically estimates ten shape coefficients (`betas`) from limb lengths, hip width and less heavily weighted shoulder and torso measurements. The normal range is [−2, 2]. A reliable path from the hip midpoint through the navel, chest and neck to the head adds the `spine_to_head` measurement and allows [−3, 3]. No height or weight input is required. If too few reliable segments remain or estimation fails, the fit uses the selected template with zero coefficients and records the reason in `shape.reason`.
 
 The pose solver holds that shape fixed (`parameters.betas_fixed` is true). It aligns the hips and shoulders and initializes each limb from observed directions. When angular constraints are available, it also tests a whole-body adjustment before the four optimization stages for the root, torso, limbs and full pose. All 46 pose parameters are eligible. Missing or inconsistent observations can leave parameters frozen. For example, a head center alone cannot resolve a head turn. The solver uses compatible SDK orientation axes and directions from landmarks such as the nose and ears. See the [mapping and solver details](docs/impletement/architecture.md#pipeline-and-runtime).
 
 Mapping `k4abt32-skel24.v3` estimates the offset between SDK `HEAD` and SKEL `head` using the nose and reliable pairs of ears or eyes. It accounts for this offset during shape estimation and uses the corrected target for initialization and pose fitting. When landmarks are insufficient or inconsistent, a reliable HEAD still supplies a direct position. **FIT QUALITY** reports corrected head errors and shows the raw joint distance separately when a correction was applied. Refit a saved observation to use the new mapping.
 
-Each new output directory contains `result.json` (`pdse.skeleton.v2`), `skeleton.obj` and `skin.obj`. The service also reads existing `pdse.skeleton.v1` results. The JSON preserves the selected observation, input SHA-256, template identity, 24 fitted joints and their orientations, topology, solver parameters and diagnostics. Joint positions and mesh vertices use depth-camera millimeters. Any floor reference is preserved for display. Existing output paths are protected against overwrite.
+Each new output directory contains `result.json` (`pdse.skeleton.v2`), `skeleton.obj` and `skin.obj`. The service also reads existing `pdse.skeleton.v1` results. The JSON records `fit_strategy` at the top level and preserves the selected observation, input SHA-256, template identity, 24 fitted joints and their orientations, topology, solver parameters and diagnostics. Joint positions and mesh vertices use depth-camera millimeters. Any floor reference is preserved for display. Existing output paths are protected against overwrite.
 
 Check `shape.source`, the stage termination reasons and warnings even when a run completes. Position errors compare the same targets before and after pose optimization. Angular errors are reported separately in degrees. The warning `initial_joint_positions_retained` means the optimizer would have increased the weighted position RMSE. PDSE kept the initial constrained joint centers and may have retained improved head, wrist or foot rotations. A single frame can support several plausible shapes and poses. Small residuals measure agreement with the SDK and cannot establish anatomical accuracy.
 
@@ -269,7 +271,7 @@ Check each group's `status`, `reason` and the report's `fit_warnings`. Missing e
 
 #### Fitting and reviewing results in VisualPanel
 
-Start the [service](#6-start-the-service) in the GPU container. In **Skeleton display**, open a photo or pause a recording at the desired frame. Under **SKEL FIT**, confirm **Body**, **Version** and **Gender**, then select **Fit skeleton**. Wait for any other active job to finish before starting a fit. Cancelled and failed tasks publish no result.
+Start the [service](#6-start-the-service) in the GPU container. In **Skeleton display**, open a photo or pause a recording at the desired frame. Under **SKEL FIT**, leave **Strategy** on **Keypoints**, confirm **Body**, **Version** and **Gender**, then select **Fit skeleton**. Wait for any other active job to finish before starting a fit. Cancelled and failed tasks publish no result.
 
 By default the service saves each fit in `outputs/skeletons/<capture>-skeleton-<short-id>/`. The capture name comes from the original photo directory or the recording filename without `.mkv`. The short ID is the first eight hexadecimal characters of the job ID. For example, fitting `walk-31049b59.mkv` can produce `walk-31049b59-skeleton-08d85567/`. CLI runs keep the directory supplied via `--output`.
 
@@ -281,10 +283,10 @@ After fitting or opening a saved result, select **FIT QUALITY** in the left side
 | --- | --- |
 | `GET /capabilities` | `skeleton.templates` reports available local files. CUDA execution is checked at fit time. |
 | `GET /resources/file?path=…&fingerprint=sha256` | Returns original keypoint JSON bytes and the quoted SHA256 in `ETag`. |
-| `POST /jobs/skeleton` | Send `path`, `keypoints_sha256` (unquoted digest), integer `frame_id` and `body_id`, `gender` and `version`. The service chooses the model and output directories. |
-| `GET /jobs/events`, `GET /jobs/{id}`, `POST /jobs/{id}/stop` | Follow progress, inspect completion or cancel. A completed job supplies `skeleton_id`. |
+| `POST /jobs/skeleton` | Send `path`, `keypoints_sha256` (unquoted digest), integer `frame_id` and `body_id`, `gender` and `version`. Optional `fit_strategy` defaults to `keypoints`. The service chooses the model and output directories. |
+| `GET /jobs/events`, `GET /jobs/{id}`, `POST /jobs/{id}/stop` | Follow progress, inspect completion or cancel. The job reports `fit_strategy` and supplies `skeleton_id` on completion. |
 | `GET /resources/rgb/preview` | Returns the original JPEG when the photo or MKV `path`, `frame_id`, `timestamp_usec` and `camera_calibration_id` match. |
-| `GET /skeletons` | Lists saved fits with optional `keypoints_sha256`, `frame_id`, `body_id` filters. Each item includes the directory name as `id`, the original `source_file` and its `input_type`. |
+| `GET /skeletons` | Lists saved fits with optional `keypoints_sha256`, `frame_id`, `body_id` filters. Each item includes the directory name as `id`, `source_file`, `input_type` and `fit_strategy`. |
 | `GET /skeletons/file?id=…&artifact=…` | Reads `result.json` (default), `skeleton.obj` or `skin.obj` from one complete run. |
 | `GET /analyses/posture?skeleton_id=…&directory=outputs` | Returns an uncached `pdse.posture.v1` report for one complete v1 or v2 fit. |
 

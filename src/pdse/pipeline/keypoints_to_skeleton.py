@@ -9,10 +9,10 @@ from pdse.inference.skeleton.skel import SKELModel, check_finite
 from pdse.pipeline.skel_pose_initialization import initial_parameters
 from pdse.pipeline.skel_pose_optimization import optimize
 from pdse.pipeline.skel_shape_optimization import estimate_shape
-from pdse.types.config import SKELConfig
+from pdse.types.config import DEFAULT_SKEL_FIT_STRATEGY, SKELConfig, SKELFitStrategy
 from pdse.types.skeleton import (CAMERA, JointConstraint, SkeletonFit, SkeletonFitError, SkeletonObservation,
                                  TriangleMesh, is_depth_camera, is_keypoint_source, is_vector, shape_coefficient_limit,
-                                 valid_joint_quality)
+                                 valid_joint_quality, valid_rig_observation)
 from pdse.utils.geometry.skel_landmarks import estimate_head_alignment
 from pdse.utils.geometry.transforms import (CAMERA_TO_SOLVER, bone_orientation_to_camera, camera_mm_to_skel_m,
                                             skel_m_to_camera_mm)
@@ -91,6 +91,18 @@ def select_observation(data: dict, *, frame_id: Optional[int] = None,
         raise SkeletonFitError(status, "No body detected in the selected frame")
     if status not in ("detected", "partial"):
         raise SkeletonFitError("invalid_input", "Unknown keypoint frame status")
+    pair_index = None
+    if data.get("camera_mode") == "dual":
+        pair_index = frame.get("pair_index")
+        if not valid_rig_observation(data.get("rig"), pair_index):
+            raise SkeletonFitError("invalid_input", "Expected a dual-camera pair in camera A coordinates")
+        if "views" in frame:
+            views = frame["views"]
+            master = views.get("a") if isinstance(views, dict) else None
+            if (not isinstance(master, dict) or master.get("frame_id") != frame["frame_id"]
+                    or master.get("timestamp_usec") != timestamp):
+                raise SkeletonFitError("invalid_input", "Fused frame does not match camera A")
+    # The primary bodies already contain the fusion result. The views are raw SDK observations.
     bodies = frame.get("bodies")
     if "num_bodies" in frame and (not isinstance(bodies, list) or type(frame["num_bodies"]) is not int
                                   or frame["num_bodies"] != len(bodies)):
@@ -109,7 +121,7 @@ def select_observation(data: dict, *, frame_id: Optional[int] = None,
     return SkeletonObservation(
         source_file=data["source_file"], input_type=data["input_type"],
         skeleton_definition=data["skeleton_definition"], frame_id=frame["frame_id"],
-        timestamp_usec=timestamp, body_id=body["body_id"], status=status,
+        timestamp_usec=timestamp, body_id=body["body_id"], status=status, pair_index=pair_index,
         joint_names=tuple(data["joint_names"]), positions_mm=_vectors(body, "joint_positions", 3),
         confidences=tuple(confidences), validity=tuple(validity), orientations_wxyz=orientations,
     )
@@ -117,8 +129,10 @@ def select_observation(data: dict, *, frame_id: Optional[int] = None,
 
 def prepare_skeleton(
     keypoints_path: Path, *, frame_id: Optional[int] = None, body_id: Optional[int] = None,
-    expected_sha256: Optional[str] = None,
+    expected_sha256: Optional[str] = None, fit_strategy: SKELFitStrategy = DEFAULT_SKEL_FIT_STRATEGY,
 ) -> Tuple[SkeletonObservation, Tuple[JointConstraint, ...], dict]:
+    if fit_strategy != "keypoints":
+        raise SkeletonFitError("invalid_input", "Unsupported SKEL fit strategy: " + str(fit_strategy))
     data, digest = read_keypoints(keypoints_path, expected_sha256)
     observation = select_observation(data, frame_id=frame_id, body_id=body_id)
     constraints, mapping = build_constraints(observation, joint_names=JOINT_NAMES)
@@ -131,16 +145,15 @@ def prepare_skeleton(
                   body_id=observation.body_id, status=observation.status)
     if isinstance(data.get("calibration"), dict):
         source["camera_calibration_id"] = data["calibration"].get("id")
-    if data.get("camera_mode") == "dual":
-        selected = next(f for f in data["frames"] if f["frame_id"] == observation.frame_id)
-        source.update(camera_mode="dual", rig=data.get("rig"), pair_index=selected.get("pair_index"))
+    if observation.pair_index is not None:
+        source.update(camera_mode="dual", rig=data["rig"], pair_index=observation.pair_index)
     raw = {"joint_names": data["joint_names"], "bone_list": data.get("bone_list"),
            "coordinates": data["coordinates"], "joint_positions": observation.positions_mm,
            "joint_confidences": observation.confidences, "joint_validity": observation.validity}
     if observation.orientations_wxyz is not None:
         raw["joint_orientations"] = observation.orientations_wxyz
     provenance = {
-        "input": source, "observation": raw, "mapping": mapping,
+        "fit_strategy": fit_strategy, "input": source, "observation": raw, "mapping": mapping,
         "floor_calibration": data.get("floor_calibration"),
         "coordinates": {**CAMERA, "floor_applied": False, "camera_to_solver_rotation": CAMERA_TO_SOLVER,
                         "camera_to_solver_scale": 0.001, "solver_unit": "m",
@@ -258,10 +271,12 @@ def fit_observation(config: SKELConfig, observation: SkeletonObservation,
 
 
 def fit_skeleton(keypoints_path: Path, output_dir: Path, config: SKELConfig, *,
-                 frame_id: Optional[int] = None, body_id: Optional[int] = None) -> dict:
+                 frame_id: Optional[int] = None, body_id: Optional[int] = None,
+                 fit_strategy: SKELFitStrategy = DEFAULT_SKEL_FIT_STRATEGY) -> dict:
     output_dir = Path(output_dir)
     if output_dir.exists() or output_dir.is_symlink():
         raise FileExistsError("Skeleton output already exists: {}".format(output_dir))
-    observation, constraints, provenance = prepare_skeleton(keypoints_path, frame_id=frame_id, body_id=body_id)
+    observation, constraints, provenance = prepare_skeleton(
+        keypoints_path, frame_id=frame_id, body_id=body_id, fit_strategy=fit_strategy)
     result = fit_observation(config, observation, constraints)
     return write_skeleton_result(output_dir, result, provenance)

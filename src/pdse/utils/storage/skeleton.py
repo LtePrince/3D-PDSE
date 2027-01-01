@@ -10,10 +10,10 @@ import stat
 from typing import Optional, Tuple
 
 from pdse import __version__
-from pdse.types.config import SKEL_GENDERS, SKEL_VERSIONS
+from pdse.types.config import SKEL_FIT_STRATEGIES, SKEL_GENDERS, SKEL_VERSIONS
 from pdse.types.skeleton import (LEGACY_SCHEMA, SCHEMA, SkeletonFit, SkeletonFitError, TriangleMesh,
                                  is_depth_camera, is_keypoint_source, is_vector, shape_coefficient_limit,
-                                 valid_joint_quality)
+                                 valid_joint_quality, valid_rig_observation)
 from pdse.utils.processing.k4abt_skel import MAPPING_VERSION
 from pdse.utils.storage.analyses import atomic_json
 from pdse.utils.storage.library import MAX_JSON_BYTES
@@ -198,6 +198,8 @@ def _validate_manifest(data):
     try:
         source, model, obs = data["input"], data["model"], data["observation"]
         schema = data["schema_version"]
+        if data.get("fit_strategy", "keypoints") not in SKEL_FIT_STRATEGIES:
+            raise SkeletonFitError("invalid_result", "Unknown SKEL fit strategy")
         if (schema not in (LEGACY_SCHEMA, SCHEMA) or data["status"] != "completed" or data["meshes"] != MESHES
                 or not is_depth_camera(data["coordinates"]) or data["coordinates"]["floor_applied"] is not False):
             raise SkeletonFitError("invalid_result", "Invalid skeleton format or coordinates")
@@ -206,6 +208,9 @@ def _validate_manifest(data):
                 or any(type(source[k]) is not int or source[k] < 0 for k in ("frame_id", "body_id", "timestamp_usec"))
                 or source["body_id"] >= 0xffffffff):
             raise SkeletonFitError("invalid_result", "Invalid keypoint source")
+        if source.get("camera_mode") == "dual" and not valid_rig_observation(
+                source.get("rig"), source.get("pair_index")):
+            raise SkeletonFitError("invalid_result", "Invalid dual-camera skeleton source")
         if (not is_depth_camera(obs["coordinates"]) or not isinstance(obs["joint_names"], list)
                 or len(obs["joint_names"]) != 32 or len(set(obs["joint_names"])) != 32
                 or not all(map(_text, obs["joint_names"])) or not valid_joint_quality(
@@ -316,7 +321,7 @@ def list_skeletons(root: Path, *, keypoints_sha256=None, frame_id=None, body_id=
                 ("keypoints_sha256", keypoints_sha256), ("frame_id", frame_id), ("body_id", body_id))):
             continue
         items.append({
-            "id": run.name, "modified": modified,
+            "id": run.name, "modified": modified, "fit_strategy": data.get("fit_strategy", "keypoints"),
             **{k: source[k] for k in ("source_file", "input_type", "keypoints_file", "keypoints_sha256",
                                       "frame_id", "timestamp_usec", "body_id")},
             "gender": data["model"]["gender"], "version": data["model"]["version"],

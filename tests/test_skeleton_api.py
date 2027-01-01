@@ -58,11 +58,13 @@ class SkeletonAPITests(unittest.TestCase):
             return process
 
         with patch("pdse.runtime.jobs.subprocess.Popen", worker):
-            request = {**self.request, "path": str(self.source.relative_to(self.library.root))}
+            request = {**self.request, "path": str(self.source.relative_to(self.library.root)),
+                       "fit_strategy": "keypoints"}
             response = self.client.post("/api/v1/jobs/skeleton", json=request)
             self.assertEqual(response.status_code, 202, response.text)
             job = response.json()
             self.assertEqual(job["kind"], "skeleton")
+            self.assertEqual(job["fit_strategy"], "keypoints")
             self.assertEqual(job["source_path"], str(self.source))
             self.assertIsNone(job["skeleton_id"])
             for key, value in self.options.items():
@@ -76,6 +78,7 @@ class SkeletonAPITests(unittest.TestCase):
         self.assertEqual(result["skeleton_id"], expected)
         item, = self.client.get("/api/v1/skeletons").json()["items"]
         self.assertEqual(item["id"], expected)
+        self.assertEqual(item["fit_strategy"], "keypoints")
         self.assertEqual((item["source_file"], item["input_type"]), ("photo", "rgbd_photo"))
         self.assertNotIn("name", item)
         mesh = self.client.get("/api/v1/skeletons/file", params={"id": item["id"], "artifact": "skeleton.obj"})
@@ -87,6 +90,8 @@ class SkeletonAPITests(unittest.TestCase):
                 ("gender", "neutral", 422, "invalid_request"), ("frame_id", True, 422, "invalid_request"),
                 ("body_id", "7", 422, "invalid_request"), ("version", "3", 422, "invalid_request"),
                 ("keypoints_sha256", "bad", 422, "invalid_request"),
+                ("fit_strategy", "local_point_cloud", 422, "invalid_request"),
+                ("fit_strategy", "depth_point_cloud", 422, "invalid_request"),
                 ("model_dir", "/tmp", 422, "invalid_request"), ("device", "cpu", 422, "invalid_request"),
                 ("output", "other", 422, "invalid_request"), ("body_id", 0, 400, "body_not_found"),
                 ("keypoints_sha256", "0" * 64, 409, "input_changed"), ("gender", "male", 409, "model_unavailable"),
@@ -104,6 +109,10 @@ class SkeletonAPITests(unittest.TestCase):
 
         run = self.root / "photo-91-female"
         write_run(self.source, run)
+        manifest = run / "result.json"
+        previous = json.loads(manifest.read_text())
+        del previous["fit_strategy"]
+        manifest.write_text(json.dumps(previous))
         self.source.unlink()
         (self.base / "weights" / "v1.1.1" / "skel_female.pkl").unlink()
         filters = {k: self.options[k] for k in ("frame_id", "body_id", "keypoints_sha256")}
@@ -112,6 +121,7 @@ class SkeletonAPITests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             item, = response.json()["items"]
             self.assertEqual(item["id"], run.name)
+            self.assertEqual(item["fit_strategy"], "keypoints")
             self.assertEqual(item["weighted_rmse_mm"], 5)
             self.assertEqual(item["termination_reason"], "iteration_limit")
             self.assertEqual(item["timestamp_usec"], 123456)

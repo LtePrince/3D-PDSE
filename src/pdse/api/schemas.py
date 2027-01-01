@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field, model_validator
 from typing import Literal, Optional
 
 from pdse.inputs.cameras.config import CameraConfig, RigCaptureConfig
-from pdse.types.config import SKELGender, SKELVersion
+from pdse.types.config import DEFAULT_SKEL_FIT_STRATEGY, SKELFitStrategy, SKELGender, SKELVersion
 from pdse.utils.constants.fusion_configs import DEFAULT_FUSION_STRATEGY, FusionStrategy
 
 
@@ -25,6 +25,7 @@ class SkeletonRequest(BaseModel, extra="forbid"):
     body_id: int = Field(strict=True, ge=0, lt=0xffffffff)
     gender: SKELGender
     version: SKELVersion
+    fit_strategy: SKELFitStrategy = DEFAULT_SKEL_FIT_STRATEGY
 
 
 class InferenceRequest(BaseModel):

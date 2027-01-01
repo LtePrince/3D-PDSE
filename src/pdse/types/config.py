@@ -39,8 +39,11 @@ class OfflineConfig:
 
 SKELGender = Literal["female", "male"]
 SKELVersion = Literal["1.1.1", "3.0.2"]
+SKELFitStrategy = Literal["keypoints"]
 SKEL_GENDERS = get_args(SKELGender)
 SKEL_VERSIONS = get_args(SKELVersion)
+SKEL_FIT_STRATEGIES = get_args(SKELFitStrategy)
+DEFAULT_SKEL_FIT_STRATEGY: SKELFitStrategy = "keypoints"
 
 
 @dataclass(frozen=True)

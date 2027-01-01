@@ -14,8 +14,10 @@ from pdse.utils.storage.skel_models import model_dir
 def run(args: Namespace) -> int:
     try:
         config = SKELConfig(args.model_dir or model_dir(args.version), args.gender, args.version)
-        result = fit_skeleton(args.input, args.output, config, frame_id=args.frame_id, body_id=args.body_id)
+        result = fit_skeleton(args.input, args.output, config, frame_id=args.frame_id, body_id=args.body_id,
+                              fit_strategy=args.fit_strategy)
         summary = {"status": result["status"], "result": str(args.output / "result.json"),
+                   "fit_strategy": args.fit_strategy,
                    "quality": result["quality"], "optimization": result["optimization"]}
         print(json.dumps(summary, allow_nan=False))
     except KeyboardInterrupt:

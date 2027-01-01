@@ -21,6 +21,7 @@ from pdse.runtime.rig_jobs import RIG_CAMERA_COMMANDS, RIG_COMMANDS, RigJob
 from pdse.runtime.rig_preview import read_preview_snapshot
 from pdse.runtime.workers import SOURCE_ROOT, orbbec_command, worker_environment
 from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
+from pdse.types.config import DEFAULT_SKEL_FIT_STRATEGY
 from pdse.types.skeleton import SkeletonFitError
 from pdse.utils.constants.fusion_configs import DEFAULT_FUSION_STRATEGY, FUSION_STRATEGIES
 from pdse.utils.storage.skel_models import available_templates, model_dir
@@ -111,9 +112,10 @@ class JobManager:
                 output = library.root / "analyses" / (source.name[:150] + "-analysis-" + job_id[:8])
                 create_run(output, request)
             elif kind == "skeleton":
+                fit_strategy = options.get("fit_strategy", DEFAULT_SKEL_FIT_STRATEGY)
                 observation, _, _ = prepare_skeleton(
                     source, frame_id=options["frame_id"], body_id=options["body_id"],
-                    expected_sha256=options["keypoints_sha256"])
+                    expected_sha256=options["keypoints_sha256"], fit_strategy=fit_strategy)
                 template = {"gender": options["gender"], "version": options["version"]}
                 if template not in available_templates():
                     raise SkeletonFitError("model_unavailable", "The selected SKEL template is unavailable")
@@ -138,7 +140,7 @@ class JobManager:
                 elif kind in ("rig_recording", "rig_photo"):
                     job.update(calibration_id=None)
             if kind == "skeleton":
-                job.update(**template, frame_id=observation.frame_id, body_id=observation.body_id,
+                job.update(**template, fit_strategy=fit_strategy, frame_id=observation.frame_id, body_id=observation.body_id,
                            timestamp_usec=observation.timestamp_usec, keypoints_sha256=options["keypoints_sha256"],
                            skeleton_id=None, error_code=None)
             if kind == "analysis":
@@ -392,7 +394,7 @@ class JobManager:
         except (ValueError, FileNotFoundError) as error:
             raise SkeletonFitError("invalid_result", "Incomplete or invalid skeleton result") from error
         source = result["input"]
-        if (source["keypoints_file"] != info["source_path"]
+        if (result.get("fit_strategy") != info["fit_strategy"] or source["keypoints_file"] != info["source_path"]
                 or any(source[k] != info[k] for k in ("frame_id", "timestamp_usec", "body_id", "keypoints_sha256"))
                 or any(result["model"][k] != info[k] for k in ("version", "gender"))):
             raise SkeletonFitError("invalid_result", "Skeleton worker result does not match the request")
@@ -444,6 +446,7 @@ class JobManager:
                 environment["PYTHONPATH"] += os.pathsep + str(submodule)
                 command = [sys.executable, "-B", "-m", "pdse.runtime.skeleton", str(source),
                            "--frame-id", str(info["frame_id"]), "--body-id", str(info["body_id"]),
+                           "--fit-strategy", info["fit_strategy"],
                            "--gender", info["gender"], "--version", info["version"],
                            "--model-dir", str(model_dir(info["version"])),
                            "--output", str(staging / "result")]
