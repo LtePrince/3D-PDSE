@@ -9,9 +9,10 @@ import unittest
 from unittest.mock import patch
 
 from pdse.inference.keypoints.rgbd.k4abt import BONE_LIST, JOINT_NAMES
-from pdse.pipeline.keypoints_to_skeleton import fit_skeleton
+from pdse.pipeline.skeleton_fitting import fit_skeleton
 from pdse.types.config import SKELConfig
 from pdse.types.skeleton import SkeletonFitError
+from pdse.utils.constants import fitting_configs
 from pdse.utils.geometry.transforms import skel_m_to_camera_mm
 from pdse.utils.processing.k4abt_skel import POSITION_PAIRS
 
@@ -74,7 +75,7 @@ class SKELIntegrationTests(unittest.TestCase):
         source.write_text(json.dumps(data, allow_nan=False))
         return source
 
-    def _fit_and_check(self, source, output, frame_id=None, body_id=None):
+    def _fit_and_check(self, source, output, frame_id=None, body_id=None, strategy="keypoints"):
         from skel.kin_skel import skel_joints_name
         from skel.skel_model import SKEL
 
@@ -95,10 +96,11 @@ class SKELIntegrationTests(unittest.TestCase):
             return result
 
         with patch.object(SKEL, "forward", checked_forward):
-            fit_skeleton(source, output, self.config, frame_id=frame_id, body_id=body_id)
+            fit_skeleton(source, output, self.config, frame_id=frame_id, body_id=body_id, fit_strategy=strategy)
         self.assertEqual(source.read_bytes(), original)
         result = json.loads((output / "result.json").read_text())
         self.assertEqual(result["schema_version"], "pdse.skeleton.v2")
+        self.assertEqual(result["fit_strategy"], strategy)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["model"]["device"], "cuda")
         self.assertEqual(result["model"]["version"], self.config.version)
@@ -113,7 +115,7 @@ class SKELIntegrationTests(unittest.TestCase):
         self.assertEqual(len(params["poses_rad"]), 46)
         self.assertEqual(len(params["trans_m"]), 3)
         optimization = result["optimization"]
-        root, torso, limbs, pose = optimization["stages"]
+        root, torso, limbs, pose, *surface_stages = optimization["stages"]
         self.assertEqual((torso["name"], limbs["name"]), ("torso", "limbs"))
         self.assertEqual(sorted(optimization["active_pose_indices"] + optimization["frozen_pose_indices"]),
                          list(range(46)))
@@ -134,7 +136,18 @@ class SKELIntegrationTests(unittest.TestCase):
             for metric in ("mean_mm", "rmse_mm", "max_mm", "weighted_rmse_mm"):
                 value = quality[stage][metric]
                 self.assertTrue(math.isfinite(value) and value >= 0)
-        self.assertLessEqual(quality["after"]["weighted_rmse_mm"], quality["before"]["weighted_rmse_mm"] + 1e-4)
+        if strategy == "local_point_cloud":
+            self.assertTrue(surface_stages)
+            self.assertTrue(all(s["name"] == "local_surface" for s in surface_stages))
+            surface = quality["surface"]
+            self.assertLessEqual(surface["after_rmse_mm"], surface["before_rmse_mm"])
+            self.assertEqual(surface["accepted"], surface["after_rmse_mm"] < surface["before_rmse_mm"])
+            self.assertLessEqual(quality["after"]["weighted_rmse_mm"],
+                                 surface["keypoint_rmse_mm"] + fitting_configs.MAX_JOINT_REGRESSION_MM + 0.001)
+        else:
+            self.assertFalse(surface_stages)
+            self.assertNotIn("surface", quality)
+            self.assertLessEqual(quality["after"]["weighted_rmse_mm"], quality["before"]["weighted_rmse_mm"] + 1e-4)
         for name in ("skeleton", "skin"):
             self.assertEqual(result["meshes"][name], name + ".obj")
             vertex_count, face_count, first = meshes[name]
@@ -200,6 +213,7 @@ class SKELIntegrationTests(unittest.TestCase):
         self._fit_and_check(
             Path(os.environ["PDSE_TEST_SKEL_INPUT"]), self.root / "fitted",
             frame_id=int(frame_id) if frame_id else None, body_id=int(body_id) if body_id else None,
+            strategy=os.environ.get("PDSE_TEST_SKEL_STRATEGY", "keypoints"),
         )
 
 

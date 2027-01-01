@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from pdse.cli.skeleton import parse_args
 from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
 from pdse.runtime.jobs import JobManager
 from pdse.types.skeleton import SkeletonFitError
@@ -36,9 +37,14 @@ def make_inputs(test):
     return library, source, options
 
 
-def write_run(source, run, *, frame_id=None):
-    _, _, provenance = prepare_skeleton(source, frame_id=frame_id)
-    write_skeleton_result(run, sample_fit(), provenance)
+def write_run(source, run, *, frame_id=None, fit_strategy="keypoints"):
+    _, _, provenance = prepare_skeleton(source, frame_id=frame_id, fit_strategy=fit_strategy)
+    fit = sample_fit()
+    if fit_strategy == "local_point_cloud":
+        distances = {"before_rmse_mm": 12.4, "after_rmse_mm": 8.1}
+        fit.quality["surface"] = {**distances, "accepted": True, "views": ["a"], "keypoint_rmse_mm": 5.0,
+                                  "correspondence_count": 50, "regions": [{"name": "Trunk", "count": 50, **distances}]}
+    write_skeleton_result(run, fit, provenance)
 
 
 class Worker:
@@ -95,6 +101,7 @@ class SkeletonJobTests(unittest.TestCase):
         self.assertEqual(done["fit_strategy"], "keypoints")
         command = workers[0].command
         self.assertEqual(command[command.index("--fit-strategy") + 1], "keypoints")
+        self.assertNotIn("--resource-root", command)
         self.assertRegex(done["id"], r"^[0-9a-f]{32}$")
         self.assertEqual(done["skeleton_id"], "photo-skeleton-" + done["id"][:8])
         self.assertEqual(job["filename"], done["skeleton_id"])
@@ -108,6 +115,41 @@ class SkeletonJobTests(unittest.TestCase):
         for name in ("result.json", "skeleton.obj", "skin.obj"):
             self.assertEqual((published / name).stat().st_mode & 0o777, 0o644, name)
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.options["keypoints_sha256"])
+
+    def test_local_point_cloud_passes_the_selected_library_to_the_worker_and_publishes_once(self):
+        invocations = []
+
+        def worker(command, **kwargs):
+            process = Worker(command, **kwargs)
+            args = parse_args(command[command.index("pdse.runtime.skeleton") + 1:])
+            invocations.append(args)
+            write_run(args.input, args.output, frame_id=args.frame_id, fit_strategy=args.fit_strategy)
+            return process
+
+        self.options["fit_strategy"] = "local_point_cloud"
+        with patch("pdse.runtime.jobs.subprocess.Popen", worker):
+            done = self.finish(self.start())
+        self.assertEqual(done["status"], "completed", done)
+        args, = invocations
+        self.assertEqual((args.input, args.resource_root), (self.source, self.library.root))
+        self.assertEqual((args.fit_strategy, args.frame_id, args.body_id), ("local_point_cloud", 91, 7))
+        item, = list_skeletons(self.root)
+        self.assertEqual((item["id"], item["fit_strategy"]), (done["skeleton_id"], "local_point_cloud"))
+        result = json.loads((self.root / item["id"] / "result.json").read_text())
+        self.assertEqual(result["quality"]["surface"]["after_rmse_mm"], 8.1)
+
+    def test_local_point_cloud_rejects_a_worker_output_from_the_keypoints_strategy(self):
+        def worker(*args, **kwargs):
+            process = Worker(*args, **kwargs)
+            write_run(process.source, process.output)
+            return process
+
+        self.options["fit_strategy"] = "local_point_cloud"
+        with patch("pdse.runtime.jobs.subprocess.Popen", worker):
+            done = self.finish(self.start())
+        self.assertEqual((done["status"], done["error_code"]), ("failed", "invalid_result"))
+        self.assertIsNone(done["skeleton_id"])
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_repeated_recording_fits_use_capture_name_and_never_overwrite_a_short_id(self):
         capture = "femto-bolt_720p_NFOV_UNBINNED_30fps-31049b59"

@@ -24,6 +24,7 @@ from pdse.api.schemas import AnalysisRequest, FileAction, InferenceRequest, Reco
 from pdse.inputs.preview import read_rgb_preview
 from pdse.inputs.rig import master_rgb_source, rig_input
 from pdse.runtime.jobs import JobManager
+from pdse.runtime.skeleton_preview import preview_clouds
 from pdse.types.skeleton import SkeletonFitError
 from pdse.utils.storage.calibrations import list_calibrations
 from pdse.utils.storage.library import ResourceLibrary
@@ -88,7 +89,7 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         if (request.url.path.startswith(("/api/v1/jobs/rig-", "/api/v1/rigs/"))
                 or request.url.path.endswith("/rig-capture")
                 or request.url.path in ("/api/v1/jobs/skeleton", "/api/v1/skeletons", "/api/v1/skeletons/file",
-                                        "/api/v1/analyses/posture")):
+                                        "/api/v1/skeletons/point-cloud", "/api/v1/analyses/posture")):
             first = error.errors()[0]
             message = "{}: {}".format(".".join(map(str, first["loc"])), first["msg"])
             return JSONResponse({"detail": message, "code": "invalid_request"}, status_code=422)
@@ -186,6 +187,14 @@ def create_app(base_dir=None, allowed_roots=None, manager=None, origins=None, ma
         runs = list_skeletons(library(directory).folder("skeletons"), keypoints_sha256=keypoints_sha256,
                               frame_id=frame_id, body_id=body_id)
         return JSONResponse({"items": runs}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/skeletons/point-cloud")
+    def point_cloud(path: str, keypoints_sha256: str = Query(..., pattern="^[0-9a-f]{64}$"),
+                    frame_id: int = Query(..., ge=0), body_id: int = Query(..., ge=0, lt=0xffffffff),
+                    directory: str = "outputs"):
+        with recording_previews:
+            result = preview_clouds(library(directory), path, keypoints_sha256, frame_id, body_id)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/skeletons/file")
     def skeleton_file(id: str, artifact: str = "result.json", directory: str = "outputs"):

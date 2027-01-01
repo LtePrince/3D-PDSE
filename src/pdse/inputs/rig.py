@@ -56,11 +56,14 @@ def _recorded_frame(track, row, side, offsets):
     return frame
 
 
-def iter_pairs(path: Path, session: dict):
-    """Yield matched frames in order, without decoding unpaired MKV captures for inference."""
+def iter_pairs(path: Path, session: dict, *, pair_index=None):
+    """Read all synchronized pairs or just one, preserving each MKV's clock offset."""
+    if pair_index is not None and (type(pair_index) is not int or not 1 <= pair_index <= session["count"]):
+        raise ValueError("Pair index outside the selected session")
     settings = session["settings"]
     if media_collection(path) == PHOTOS:
-        for index in range(1, session["count"] + 1):
+        indices = (pair_index,) if pair_index is not None else range(1, session["count"] + 1)
+        for index in indices:
             folder = path / "{:04d}".format(index)
             identity, row = check_pair(folder, index, settings)
             if identity != cameras(session):
@@ -77,10 +80,18 @@ def iter_pairs(path: Path, session: dict):
                     or lens.depth_mode != settings["depth"]):
                 raise ValueError("Camera {} recording does not match session calibration".format(side))
         offsets = {}
-        for row in recording_pairs(path / "pairs.jsonl", session, settings):
+        rows = stack.enter_context(closing(recording_pairs(path / "pairs.jsonl", session, settings)))
+        for row in rows:
+            # The first pair establishes the clock offsets. Skip intervening image copies.
+            if pair_index is not None and row["index"] not in (1, pair_index):
+                continue
             frames = tuple(_recorded_frame(track, row, side, offsets) for side, track in zip("ab", tracks))
+            if pair_index is not None and row["index"] != pair_index:
+                continue
             yield RigPair(row["index"], row["skew_us"], frames, lenses,
                           (row["a"]["timestamp_usec"], row["b"]["timestamp_usec"]))
+            if pair_index is not None:
+                return
 
 
 def master_rgb_source(path: Path, frame_id=None):

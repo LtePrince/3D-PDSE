@@ -1,11 +1,13 @@
 """HTTP contract for independent, single-frame skeleton runs."""
 
+import hashlib
 import importlib.util
 import json
 import unittest
 from unittest.mock import patch
 
 from pdse.analysis.posture import analyze_posture
+from pdse.inputs.human_point_cloud import CloudView
 from pdse.runtime.jobs import JobManager
 from pdse.utils.storage.skeleton import read_skeleton_result
 from test_back_analysis import FLOOR
@@ -26,6 +28,8 @@ class SkeletonAPITests(unittest.TestCase):
         self.client.__enter__()
         self.addCleanup(lambda: self.client.__exit__(None, None, None))
         self.request = {"path": str(self.source), **self.options}
+        self.preview = "/api/v1/skeletons/point-cloud"
+        self.selection = {k: self.request[k] for k in ("path", "frame_id", "body_id", "keypoints_sha256")}
 
     def test_fingerprint_is_the_hash_of_unmodified_keypoint_bytes(self):
         params = {"path": str(self.source), "fingerprint": "sha256"}
@@ -50,6 +54,98 @@ class SkeletonAPITests(unittest.TestCase):
         result = self.client.get("/api/v1/capabilities").json()["skeleton"]
         self.assertEqual(result, {"device": "cuda", "templates": [
             {"gender": "female", "version": "1.1.1"}, {"gender": "male", "version": "3.0.2"}]})
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "Point clouds use NumPy")
+    def test_point_cloud_preview_returns_uncached_flat_xyz_and_each_views_own_identity(self):
+        import numpy as np
+
+        source = json.loads(self.source.read_bytes())
+        source.update(camera_mode="dual", rig={"reference_camera": "a", "media_kind": "photo",
+                                               "session_id": "1" * 32, "calibration_id": "2" * 32})
+        frame = source["frames"][0]
+        a = {key: frame[key] for key in ("frame_id", "timestamp_usec", "status", "bodies")}
+        b = dict(a, frame_id=108, timestamp_usec=123620, bodies=[dict(a["bodies"][0], body_id=42)])
+        frame.update(pair_index=1, views={"a": a, "b": b}, association={
+            "matched_count": 1, "bodies": [{"body_id_a": 7, "body_id_b": 42, "status": "matched"}]})
+        self.source.write_text(json.dumps(source))
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        points = np.array([[[0, 0, 0], [1, -2.246, 1000]], [[3, 4, 1010], [7, 8, 900]]], dtype=np.float32)
+        views = {"a": CloudView(points, np.zeros(3), 91, 7, 123456),
+                 "b": CloudView(points[1:], np.array([10, 20, 0]), 108, 42, 123620)}
+        (self.base / "weights" / "v1.1.1" / "skel_female.pkl").unlink()
+        params = dict(self.selection, path=str(self.source.relative_to(self.library.root)), keypoints_sha256=digest)
+        with patch("pdse.runtime.skeleton_preview.load_human_clouds", return_value=views) as load, \
+                patch("pdse.utils.constants.fitting_configs.PREVIEW_POINTS_PER_VIEW", 2):
+            response = self.client.get(self.preview, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json(), {
+            "frame_id": 91, "body_id": 7, "timestamp_usec": 123456, "keypoints_sha256": digest,
+            "views": {
+                "a": {"frame_id": 91, "body_id": 7, "timestamp_usec": 123456,
+                      "points_mm": [1, -2.25, 1000, 7, 8, 900]},
+                "b": {"frame_id": 108, "body_id": 42, "timestamp_usec": 123620,
+                      "points_mm": [3, 4, 1010, 7, 8, 900]},
+            },
+        })
+        load.assert_called_once()
+        path, data, observation = load.call_args.args
+        self.assertEqual((path, data, load.call_args.kwargs["root"]), (self.source, source, self.library.root))
+        self.assertEqual((observation.frame_id, observation.body_id, observation.pair_index), (91, 7, 1))
+        self.assertFalse(self.manager.jobs)
+
+    def test_point_cloud_preview_rejects_stale_or_invalid_selections_before_loading_depth(self):
+        link = self.source.with_name("linked.json")
+        link.symlink_to(self.source)
+        video = self.library.root / "videos" / "input.mkv"
+        video.touch()
+        with patch("pdse.runtime.skeleton_preview.load_human_clouds") as load:
+            for key, value, status, code in (
+                ("keypoints_sha256", "bad", 422, "invalid_request"),
+                ("keypoints_sha256", "f" * 64, 409, "input_changed"),
+                ("frame_id", -1, 422, "invalid_request"), ("frame_id", 0, 400, "frame_not_found"),
+                ("body_id", 0xffffffff, 422, "invalid_request"), ("body_id", 8, 400, "body_not_found"),
+                ("path", str(video), 400, "invalid_input"), ("path", str(link), 400, None),
+                ("path", "json/missing.json", 404, None),
+            ):
+                with self.subTest(key=key, value=value):
+                    response = self.client.get(self.preview, params={**self.selection, key: value})
+                    self.assertEqual(response.status_code, status, response.text)
+                    self.assertEqual(response.json().get("code"), code)
+                    self.assertIsInstance(response.json()["detail"], str)
+            load.assert_not_called()
+
+    def test_point_cloud_preview_requires_the_selected_library_and_matching_masks(self):
+        outside = self.base / "other.json"
+        outside.write_bytes(self.source.read_bytes())
+        for path, reason in ((str(self.source), "masks"), ("../other.json", "selected library")):
+            with self.subTest(path=path):
+                response = self.client.get(self.preview, params=dict(self.selection, path=path))
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(response.json()["code"], "invalid_point_cloud")
+                self.assertIn(reason, response.json()["detail"])
+        self.assertFalse(self.manager.jobs)
+
+    def test_local_point_cloud_job_reports_worker_errors_and_forbids_resource_root_overrides(self):
+        def worker(*args, **kwargs):
+            process = Worker(*args, **kwargs)
+            process.log.write('{"status":"failed","code":"invalid_point_cloud","message":"Missing masks"}\n')
+            process.code = 1
+            return process
+
+        request = dict(self.request, fit_strategy="local_point_cloud")
+        with patch("pdse.runtime.jobs.subprocess.Popen", worker):
+            response = self.client.post("/api/v1/jobs/skeleton", json=dict(request, resource_root="/tmp"))
+            self.assertEqual(response.status_code, 422, response.text)
+            response = self.client.post("/api/v1/jobs/skeleton", json=request)
+            self.assertEqual(response.status_code, 202, response.text)
+            job = response.json()
+            self.assertEqual(job["fit_strategy"], "local_point_cloud")
+            self.manager.jobs[job["id"]]["thread"].join(3)
+        done = self.client.get("/api/v1/jobs/" + job["id"]).json()
+        self.assertEqual((done["status"], done["error_code"], done["error"]),
+                         ("failed", "invalid_point_cloud", "Missing masks"))
+        self.assertEqual(self.client.get("/api/v1/skeletons").json()["items"], [])
 
     def test_task_contract_and_result_association(self):
         def worker(*args, **kwargs):
@@ -90,7 +186,6 @@ class SkeletonAPITests(unittest.TestCase):
                 ("gender", "neutral", 422, "invalid_request"), ("frame_id", True, 422, "invalid_request"),
                 ("body_id", "7", 422, "invalid_request"), ("version", "3", 422, "invalid_request"),
                 ("keypoints_sha256", "bad", 422, "invalid_request"),
-                ("fit_strategy", "local_point_cloud", 422, "invalid_request"),
                 ("fit_strategy", "depth_point_cloud", 422, "invalid_request"),
                 ("model_dir", "/tmp", 422, "invalid_request"), ("device", "cpu", 422, "invalid_request"),
                 ("output", "other", 422, "invalid_request"), ("body_id", 0, 400, "body_not_found"),

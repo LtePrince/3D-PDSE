@@ -153,6 +153,29 @@ def _validate_quality(quality, mapping, optimization):
                 raise SkeletonFitError("invalid_result", "Invalid SKEL metric: " + metric)
 
 
+def _validate_surface(data):
+    quality = data["quality"]
+    if data.get("fit_strategy") != "local_point_cloud":
+        if "surface" in quality:
+            raise SkeletonFitError("invalid_result", "Unexpected surface diagnostics for a keypoint fit")
+        return
+    surface = quality["surface"]
+    views, regions, count = surface["views"], surface["regions"], surface["correspondence_count"]
+    cameras = ("a", "b") if data["input"].get("camera_mode") == "dual" else ("a",)
+    if (data["schema_version"] != SCHEMA or type(surface["accepted"]) is not bool
+            or not isinstance(views, list) or not views or any(side not in cameras for side in views)
+            or len(set(views)) != len(views) or type(count) is not int or count <= 0
+            or not _number(surface["keypoint_rmse_mm"], 0)
+            or not isinstance(regions, list) or not regions
+            or any(not _text(r["name"]) or type(r["count"]) is not int or r["count"] <= 0 for r in regions)
+            or len({r["name"] for r in regions}) != len(regions) or sum(r["count"] for r in regions) != count
+            or any(not _number(row[k], 0) for row in [surface, *regions]
+                   for k in ("before_rmse_mm", "after_rmse_mm"))
+            or surface["after_rmse_mm"] > surface["before_rmse_mm"]
+            or (not surface["accepted"] and surface["after_rmse_mm"] != surface["before_rmse_mm"])):
+        raise SkeletonFitError("invalid_result", "Invalid local surface diagnostics")
+
+
 def _validate_pose(optimization):
     names, stages = optimization["pose_names"], optimization["stages"]
     active, frozen = optimization["active_pose_indices"], optimization["frozen_pose_indices"]
@@ -223,6 +246,7 @@ def _validate_manifest(data):
             raise SkeletonFitError("invalid_result", "Invalid SKEL model")
         _validate_geometry(data["parameters"], data["skeleton"], schema)
         _validate_quality(data["quality"], data["mapping"], data["optimization"])
+        _validate_surface(data)
         if schema == SCHEMA:
             _validate_shape(data["shape"], data["parameters"]["betas"], data["mapping"]["version"])
             _validate_pose(data["optimization"])

@@ -93,6 +93,10 @@ class SKELModel:
         offsets = model.J_regressor_osim @ model.shapedirs.flatten(1)
         return torch.cat((base[None], base[None] + offsets.reshape(24, 3, 10).permute(2, 0, 1)))
 
+    def skin_regions(self):
+        """Dominant joint for each skin vertex, in the loaded template's joint order."""
+        return self._model.skin_weights.to_dense().argmax(dim=1).cpu().numpy()
+
     def rest_face_offsets_by_shape(self, names):
         """Neutral skin landmarks relative to the SKEL head for zero and each unit beta."""
         import torch

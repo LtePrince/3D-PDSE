@@ -14,7 +14,8 @@ from unittest.mock import patch
 from pdse.cli.main import main as cli_main
 from pdse.inference.keypoints.rgbd.k4abt import BONE_LIST, JOINT_NAMES
 from pdse.inference.skeleton.skel import SKELModel
-from pdse.pipeline.keypoints_to_skeleton import _residuals, fit_skeleton, prepare_skeleton, select_observation
+from pdse.pipeline.keypoints_to_skeleton import _residuals, prepare_skeleton, select_observation
+from pdse.pipeline.skeleton_fitting import fit_skeleton
 from pdse.runtime.skeleton import main
 from pdse.types.config import SKELConfig
 from pdse.types.skeleton import SkeletonFit, SkeletonFitError, TriangleMesh
@@ -339,7 +340,7 @@ class SkeletonPipelineTests(unittest.TestCase):
 
     def test_invalid_master_and_unavailable_strategies_stop_before_model_loading(self):
         with patch.object(SKELModel, "load_model") as load:
-            for strategy in ("local_point_cloud", "depth_point_cloud", "unknown"):
+            for strategy in ("depth_point_cloud", "unknown"):
                 with self.assertRaisesRegex(SkeletonFitError, "strategy"):
                     fit_skeleton(self.source, self.output, self.config, fit_strategy=strategy)
             data = photo()

@@ -10,7 +10,7 @@ An independent RGBD analysis core, CLI, and FastAPI service for [3D-VisualPanel]
 - IMU-assisted floor calibration with saved camera-pose references.
 - Single-photo back-surface analysis: calibrated point clouds, surface contours, and an estimated spinal surface line.
 - Resource upload/download/deletion, serialized jobs, cancellation, and SSE progress.
-- Single-frame [SKEL fitting](#single-frame-skel-fitting) from saved K4ABT keypoints in the CLI and VisualPanel, with automatic shape estimation, pose fitting, diagnostics and both skeleton and skin meshes.
+- Single-frame [SKEL fitting](#single-frame-skel-fitting) from saved K4ABT keypoints in the CLI and VisualPanel, with automatic shape estimation, optional local point cloud refinement, diagnostics and both skeleton and skin meshes.
 - [Standing posture measurements](#standing-posture-measurements) from one fitted skeleton in Python or over HTTP.
 
 Single-camera acquisition and K4ABT inference have been verified with a physical Femto Bolt in the SDK container. Live RGB preview and timestamp pairing have been exercised on two wired Femto Bolts. Board calibration and overlap metrics still need physical validation. Pure RGB inference, real-time human pose analysis, video surface fusion, posture classification and motion metrics remain planned. See the [functional design](docs/design/features.md) for scope and limitations.
@@ -198,7 +198,7 @@ Check `processing.fusion_strategy` and `summary.pairs_with_matches` in the JSON.
 
 Use an existing `pdse.keypoints.v1` result from a photo or recording. Inside the container, replace the example path and IDs with values from the JSON. A recording requires a recorded `frame_id`. A frame with multiple people requires a `body_id`. Both may be omitted for a single-person photo.
 
-Single- and dual-camera inputs use the same single-frame solver. For dual results, select the fused person in `frames[].bodies` using camera A’s recorded `frame_id` and `body_id`. The solver reads the saved keypoints directly, without repeating fusion or loading point clouds. The fit retains `input.rig`, `input.pair_index` and the embedded floor reference for preview.
+Single- and dual-camera inputs use the same single-frame solver. For dual results, select the fused person in `frames[].bodies` using camera A’s recorded `frame_id` and `body_id`. Both strategies reuse the saved observation without repeating fusion. The fit retains `input.rig`, `input.pair_index` and the embedded floor reference for preview.
 
 The pipeline checks the observation before loading SKEL. It requires at least eight of twelve limb positions, including both hips, both shoulders, one knee and one elbow. A reliable head center adds a thirteenth position. Each position requires a valid flag and confidence of at least 2. Additional keypoints and optional SDK orientations can supply angular constraints.
 
@@ -228,7 +228,11 @@ python3 -B -m pdse skeleton "$INPUT" \
   --output outputs/skeletons/photo-91-body-1
 ```
 
-The default and only supported fit strategy is `keypoints`. The CLI defaults to `models/skel/v<version>` and accepts a trusted directory override via `--model-dir`. The same options are available through `python3 -B -m pdse.runtime.skeleton`.
+The default `keypoints` strategy needs only the saved JSON and model. To refine the same observation against measured depth, rerun with `--fit-strategy local_point_cloud` and a new output directory. No previous fit is required. The optional `--resource-root outputs` selects the media and mask library. By default PDSE uses the parent of `json/`.
+
+Local refinement requires SciPy and the native Microsoft K4A adapter. Keep the original photo or recording under `photos/` or `videos/`, and the depth masks from the same inference run under `masks/`. For a dual session keep the entire session and its linked calibration. A matched person uses A and B with their own mask labels. An unmatched or ambiguous person uses A alone.
+
+The CLI defaults to `models/skel/v<version>` and accepts a trusted directory override via `--model-dir`. The same options are available through `python3 -B -m pdse.runtime.skeleton`.
 
 PDSE automatically estimates ten shape coefficients (`betas`) from limb lengths, hip width and less heavily weighted shoulder and torso measurements. The normal range is [−2, 2]. A reliable path from the hip midpoint through the navel, chest and neck to the head adds the `spine_to_head` measurement and allows [−3, 3]. No height or weight input is required. If too few reliable segments remain or estimation fails, the fit uses the selected template with zero coefficients and records the reason in `shape.reason`.
 
@@ -238,7 +242,9 @@ Mapping `k4abt32-skel24.v3` estimates the offset between SDK `HEAD` and SKEL `he
 
 Each new output directory contains `result.json` (`pdse.skeleton.v2`), `skeleton.obj` and `skin.obj`. The service also reads existing `pdse.skeleton.v1` results. The JSON records `fit_strategy` at the top level and preserves the selected observation, input SHA-256, template identity, 24 fitted joints and their orientations, topology, solver parameters and diagnostics. Joint positions and mesh vertices use depth-camera millimeters. Any floor reference is preserved for display. Existing output paths are protected against overwrite.
 
-Check `shape.source`, the stage termination reasons and warnings even when a run completes. Position errors compare the same targets before and after pose optimization. Angular errors are reported separately in degrees. The warning `initial_joint_positions_retained` means the optimizer would have increased the weighted position RMSE. PDSE kept the initial constrained joint centers and may have retained improved head, wrist or foot rotations. A single frame can support several plausible shapes and poses. Small residuals measure agreement with the SDK and cannot establish anatomical accuracy.
+Local refinement holds `betas` fixed and adjusts pose and translation. Missing or mismatched inputs and insufficient initial surface overlap fail the fit. If no refinement step passes the surface and joint checks, PDSE keeps the keypoint fit and records `keypoint_fit_retained`. Check `quality.surface` for the decision, contributing cameras, correspondence counts and point-to-plane RMSE by region. Compare `quality.surface.keypoint_rmse_mm` with `quality.after.weighted_rmse_mm` for weighted joint error before and after refinement.
+
+Check `shape.source`, the stage termination reasons and warnings even when a run completes. Position errors compare the same targets before and after pose optimization. Angular errors are reported separately in degrees. During the keypoint stage, `initial_joint_positions_retained` means the optimizer would have increased the weighted position RMSE. PDSE kept the initial constrained joint centers and may have retained improved head, wrist or foot rotations. A single frame can support several plausible shapes and poses. Small joint or surface residuals cannot establish anatomical accuracy.
 
 #### Standing posture measurements
 
@@ -271,11 +277,13 @@ Check each group's `status`, `reason` and the report's `fit_warnings`. Missing e
 
 #### Fitting and reviewing results in VisualPanel
 
-Start the [service](#6-start-the-service) in the GPU container. In **Skeleton display**, open a photo or pause a recording at the desired frame. Under **SKEL FIT**, leave **Strategy** on **Keypoints**, confirm **Body**, **Version** and **Gender**, then select **Fit skeleton**. Wait for any other active job to finish before starting a fit. Cancelled and failed tasks publish no result.
+Start the [service](#6-start-the-service) in the GPU container. In **Skeleton display**, open a photo or pause a recording at the desired frame. Under **SKEL FIT**, choose **Keypoints** or **Local point cloud** under **Strategy**, confirm **Body**, **Version** and **Gender**, then select **Fit skeleton**. Wait for any other active job to finish before starting a fit. Cancelled and failed tasks publish no result. **Direct depth fitting** remains disabled.
 
 By default the service saves each fit in `outputs/skeletons/<capture>-skeleton-<short-id>/`. The capture name comes from the original photo directory or the recording filename without `.mkv`. The short ID is the first eight hexadecimal characters of the job ID. For example, fitting `walk-31049b59.mkv` can produce `walk-31049b59-skeleton-08d85567/`. CLI runs keep the directory supplied via `--output`.
 
 **SKELETON FILES** lists complete, accessible fits under the selected resource directory’s `skeletons/` folder, newest first, with the frame, body, gender and model version below each directory name. JSON exports use that name with a `.json` extension. Opening a saved fit requires read access to its three files and works after a service restart, even without the original input or weights.
+
+To inspect the measured surface, select a person in a photo or paused recording. Enable **Point cloud A** or **Point cloud B** (dual only) in **DISPLAY LAYERS**. These optional previews require the original media and matching masks. Visibility does not change the fitting strategy.
 
 After fitting or opening a saved result, select **FIT QUALITY** in the left sidebar. The button shows the final position RMSE. The dialog compares joint errors, reports shoulder width and midpoint errors, and shows the shape estimate, angular constraints, optimization stages and the initial and final pose parameters with any freeze reasons. Older results show the diagnostics they recorded.
 
@@ -283,9 +291,10 @@ After fitting or opening a saved result, select **FIT QUALITY** in the left side
 | --- | --- |
 | `GET /capabilities` | `skeleton.templates` reports available local files. CUDA execution is checked at fit time. |
 | `GET /resources/file?path=…&fingerprint=sha256` | Returns original keypoint JSON bytes and the quoted SHA256 in `ETag`. |
-| `POST /jobs/skeleton` | Send `path`, `keypoints_sha256` (unquoted digest), integer `frame_id` and `body_id`, `gender` and `version`. Optional `fit_strategy` defaults to `keypoints`. The service chooses the model and output directories. |
+| `POST /jobs/skeleton` | Send `path`, `keypoints_sha256` (unquoted digest), integer `frame_id` and `body_id`, `gender` and `version`. Optional `fit_strategy` accepts `keypoints` (default) or `local_point_cloud`. The service chooses the model and output directories. |
 | `GET /jobs/events`, `GET /jobs/{id}`, `POST /jobs/{id}/stop` | Follow progress, inspect completion or cancel. The job reports `fit_strategy` and supplies `skeleton_id` on completion. |
 | `GET /resources/rgb/preview` | Returns the original JPEG when the photo or MKV `path`, `frame_id`, `timestamp_usec` and `camera_calibration_id` match. |
+| `GET /skeletons/point-cloud` | Supply the keypoint JSON `path`, unquoted `keypoints_sha256`, `frame_id`, `body_id` and optional `directory` (default `outputs`). Returns flat XYZ `points_mm` in A’s depth frame for `views.a` and matched `views.b`, up to 18,000 points per view. |
 | `GET /skeletons` | Lists saved fits with optional `keypoints_sha256`, `frame_id`, `body_id` filters. Each item includes the directory name as `id`, `source_file`, `input_type` and `fit_strategy`. |
 | `GET /skeletons/file?id=…&artifact=…` | Reads `result.json` (default), `skeleton.obj` or `skin.obj` from one complete run. |
 | `GET /analyses/posture?skeleton_id=…&directory=outputs` | Returns an uncached `pdse.posture.v1` report for one complete v1 or v2 fit. |
@@ -493,6 +502,8 @@ PDSE_TEST_SKEL_FRAME_ID=91 \
 PDSE_TEST_SKEL_BODY_ID=1 \
 python3 -B -m unittest discover -s tests -p 'test_skel*.py' -v
 ```
+
+Add `PDSE_TEST_SKEL_STRATEGY=local_point_cloud` to the command to test refinement on the selected real frame. Keep the original RGBD media, calibration and matched masks in the same resource library. The test checks every SKEL forward pass against the saved beta vector.
 
 HTTP tests additionally need `httpx` and the `api` extra. SDK/camera tests are opt-in. For an SDK recording test inside the container:
 

@@ -450,6 +450,8 @@ class JobManager:
                            "--gender", info["gender"], "--version", info["version"],
                            "--model-dir", str(model_dir(info["version"])),
                            "--output", str(staging / "result")]
+                if info["fit_strategy"] == "local_point_cloud":
+                    command += ["--resource-root", str(library.root)]
             else:
                 # This service must be launched in the normal Microsoft SDK environment.
                 if "/opt/orbbec" in environment.get("LD_LIBRARY_PATH", ""):

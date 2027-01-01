@@ -7,30 +7,19 @@ from typing import Iterable
 from pdse.analysis.posture_metrics import DEFAULT_STRATEGIES, MetricUnavailable, PostureFrame, PostureStrategy
 from pdse.types.skeleton import LEGACY_SCHEMA, SCHEMA, is_depth_camera, is_vector
 from pdse.utils.constants import error
-from pdse.utils.constants.analysis_configs import HEAD, NORMAL_UNIT_TOLERANCE, PLANE_RESIDUAL_TOLERANCE_MM
-from pdse.utils.geometry.transforms import dot, unit
+from pdse.utils.constants.analysis_configs import HEAD
+from pdse.utils.geometry.floor_reference import camera_floor_plane, matching_floor
 from pdse.utils.processing.k4abt_skel import MIN_CONFIDENCE, POSITION_PAIRS
 
 
-def _floor_up(reference):
+def _floor_up(reference, source):
     """Use only the calibration captured with this fit. Camera Y may be tilted."""
     if reference is None:
         raise MetricUnavailable(error.MISSING_FLOOR)
-    try:
-        result = reference["result"]
-        plane = result["plane"]
-        n, p, d = plane["n"], plane["p"], plane["d"]
-        if (isinstance(reference["id"], str) and reference["id"].strip()
-                and result["schema_version"] == "pdse.floor-calibration.v1" and result["status"] == "accepted"
-                and result["coordinate_system"] == "depth_camera" and result["position_unit"] == "mm"
-                and plane["p_unit"] == plane["d_unit"] == "mm" and plane.get("normal_direction", "up") == "up"
-                and is_vector(n) and is_vector(p) and type(d) in (int, float) and math.isfinite(d) and d > 0
-                and abs(math.hypot(*n) - 1) <= NORMAL_UNIT_TOLERANCE
-                and abs(dot(n, p) + d) <= PLANE_RESIDUAL_TOLERANCE_MM):
-            return tuple(unit(n))
-    except (KeyError, TypeError, OverflowError):
-        pass
-    raise MetricUnavailable(error.INVALID_FLOOR)
+    plane = camera_floor_plane(matching_floor(reference, source))
+    if plane is None:
+        raise MetricUnavailable(error.INVALID_FLOOR)
+    return plane[0]
 
 
 def _supported_joints(mapping, observation):
@@ -87,7 +76,7 @@ def analyze_posture(result: dict, *, strategies: Iterable[PostureStrategy] = DEF
     joints, rejected, aligned = _skeleton(result)
     floor = result.get("floor_calibration")
     try:
-        frame = PostureFrame(joints, _floor_up(floor), aligned)
+        frame = PostureFrame(joints, _floor_up(floor, result.get("input")), aligned)
     except MetricUnavailable as exc:
         frame = PostureFrame(joints, None, aligned, str(exc))
 

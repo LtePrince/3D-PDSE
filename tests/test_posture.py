@@ -11,6 +11,8 @@ from pdse.pipeline.keypoints_to_skeleton import prepare_skeleton
 from pdse.types.skeleton import LEGACY_SCHEMA
 from pdse.utils.constants import error
 from pdse.utils.constants.analysis_configs import SHOULDERS
+from pdse.utils.geometry.floor_reference import matching_floor
+from pdse.utils.processing.skel_surface_losses import floor_plane
 from pdse.utils.storage.skeleton import read_skeleton_result, write_skeleton_result
 from test_back_analysis import FLOOR
 from test_skeleton import sample_files, sample_fit
@@ -110,6 +112,47 @@ class PostureTests(unittest.TestCase):
         self.result["floor_calibration"] = floor
         floor["result"]["status"] = "rejected"
         self.assertEqual(self.metrics()["trunk"]["reason"], error.INVALID_FLOOR)
+
+    def test_surface_and_posture_share_the_normalized_embedded_floor(self):
+        floor = self.result["floor_calibration"]
+        plane = floor["result"]["plane"]
+        plane.update(n=[0, -1.0005, 0], d=1500 * 1.0005)
+        self.assertEqual(analyze_posture(self.result)["up_depth_camera"], [0, -1, 0])
+        normal, offset = floor_plane(floor)
+        self.assertEqual(normal, (0, 1, 0))
+        self.assertAlmostEqual(offset, 1.5)
+        for obj, key, value in ((floor, "id", ""), (floor["result"], "schema_version", "other"),
+                                (plane, "normal_direction", "down"), (plane, "d", plane["d"] + 0.005)):
+            with self.subTest(key=key):
+                original = obj.get(key)
+                obj[key] = value
+                self.assertIsNone(floor_plane(floor))
+                self.assertEqual(self.metrics()["trunk"]["reason"], error.INVALID_FLOOR)
+                if original is None:
+                    del obj[key]
+                else:
+                    obj[key] = original
+
+    def test_dual_floor_belongs_to_the_master_and_linked_extrinsics(self):
+        floor = self.result["floor_calibration"]
+        floor["id"] = "f" * 32
+        rig = {"reference_camera": "a", "calibration_id": floor["id"], "session_id": "e" * 32,
+               "media_kind": "photo"}
+        self.result["input"].update(camera_mode="dual", rig=rig, pair_index=1)
+        self.assertEqual(analyze_posture(self.result)["floor_calibration_id"], floor["id"])
+        for change in ({"reference_camera": "b"}, {"calibration_id": "c" * 32}):
+            self.result["input"]["rig"] = dict(rig, **change)
+            self.assertEqual(self.metrics()["trunk"]["reason"], error.INVALID_FLOOR)
+
+        # Raw keypoints additionally carry the extrinsics and A's separate lens identifier.
+        calibration = {"id": floor["id"], "serial_a": "test-camera", "calibration_a": "a" * 64,
+                       "level": {"status": "floor", "plane": deepcopy(floor["result"]["plane"])}}
+        raw = {"camera_mode": "dual", "rig": rig, "calibration": {"id": "a" * 64},
+               "rig_calibration": calibration}
+        self.assertIs(matching_floor(floor, raw), floor)
+        for change in ({"serial_a": "other"}, {"calibration_a": "b" * 64}, {"level": {"status": "gravity"}}):
+            raw["rig_calibration"] = dict(calibration, **change)
+            self.assertIsNone(matching_floor(floor, raw))
 
     def test_bad_shoulder_evidence_does_not_drop_hip_results(self):
         self.point("humerus_l", [math.nan, 0, 0])

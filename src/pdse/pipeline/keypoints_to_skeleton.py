@@ -9,7 +9,7 @@ from pdse.inference.skeleton.skel import SKELModel, check_finite
 from pdse.pipeline.skel_pose_initialization import initial_parameters
 from pdse.pipeline.skel_pose_optimization import optimize
 from pdse.pipeline.skel_shape_optimization import estimate_shape
-from pdse.types.config import DEFAULT_SKEL_FIT_STRATEGY, SKELConfig, SKELFitStrategy
+from pdse.types.config import DEFAULT_SKEL_FIT_STRATEGY, SKEL_FIT_STRATEGIES, SKELConfig, SKELFitStrategy
 from pdse.types.skeleton import (CAMERA, JointConstraint, SkeletonFit, SkeletonFitError, SkeletonObservation,
                                  TriangleMesh, is_depth_camera, is_keypoint_source, is_vector, shape_coefficient_limit,
                                  valid_joint_quality, valid_rig_observation)
@@ -18,7 +18,7 @@ from pdse.utils.geometry.transforms import (CAMERA_TO_SOLVER, bone_orientation_t
                                             skel_m_to_camera_mm)
 from pdse.utils.processing.k4abt_skel import (MIN_CONFIDENCE, POSITION_PAIRS, build_angular_constraints,
                                              build_constraints, face_landmarks, spine_length_m, validate_constraints)
-from pdse.utils.storage.skeleton import read_keypoints, write_skeleton_result
+from pdse.utils.storage.skeleton import read_keypoints
 
 
 def _validate_header(data):
@@ -131,9 +131,13 @@ def prepare_skeleton(
     keypoints_path: Path, *, frame_id: Optional[int] = None, body_id: Optional[int] = None,
     expected_sha256: Optional[str] = None, fit_strategy: SKELFitStrategy = DEFAULT_SKEL_FIT_STRATEGY,
 ) -> Tuple[SkeletonObservation, Tuple[JointConstraint, ...], dict]:
-    if fit_strategy != "keypoints":
+    if fit_strategy not in SKEL_FIT_STRATEGIES:
         raise SkeletonFitError("invalid_input", "Unsupported SKEL fit strategy: " + str(fit_strategy))
     data, digest = read_keypoints(keypoints_path, expected_sha256)
+    return prepare_observation(data, digest, keypoints_path, frame_id, body_id, fit_strategy)
+
+
+def prepare_observation(data, digest, keypoints_path, frame_id, body_id, fit_strategy):
     observation = select_observation(data, frame_id=frame_id, body_id=body_id)
     constraints, mapping = build_constraints(observation, joint_names=JOINT_NAMES)
     validate_constraints(constraints)
@@ -223,7 +227,7 @@ def _mesh(vertices, faces):
 
 
 def fit_observation(config: SKELConfig, observation: SkeletonObservation,
-                    constraints: Tuple[JointConstraint, ...]) -> SkeletonFit:
+                    constraints: Tuple[JointConstraint, ...], *, refine=None) -> SkeletonFit:
     """Fit one validated observation and express the geometry in camera millimeters."""
     model = SKELModel(config)
     model.load_model()
@@ -246,6 +250,9 @@ def fit_observation(config: SKELConfig, observation: SkeletonObservation,
             optimization["warnings"].append(shape["reason"])
         if betas.abs().max() >= shape_coefficient_limit(row["name"] for row in shape["segments"]):
             optimization["warnings"].append("shape_coefficient_at_limit")
+        surface = None
+        if refine is not None:
+            poses, trans, surface = refine(model, betas.detach(), poses, trans, constraints, angles, optimization)
         with torch.no_grad():
             output = model.forward(poses, betas, trans, mesh=True)
         before_mm = tuple(skel_m_to_camera_mm(p) for p in before.joints[0].tolist())
@@ -255,7 +262,9 @@ def fit_observation(config: SKELConfig, observation: SkeletonObservation,
         positions = tuple(skel_m_to_camera_mm(p) for p in output.joints[0].tolist())
         quality = _residuals(model.joint_names, observation, constraints, before_mm, positions)
         quality["angular_residuals"] = angles.residuals(before, output)
-        if quality["after"]["weighted_rmse_mm"] > quality["before"]["weighted_rmse_mm"]:
+        if surface is not None:
+            quality["surface"] = surface
+        elif quality["after"]["weighted_rmse_mm"] > quality["before"]["weighted_rmse_mm"]:
             raise SkeletonFitError("optimization_failed", "SKEL weighted joint error increased", quality)
         return SkeletonFit(
             model=dict(model.metadata), betas=tuple(betas.tolist()),
@@ -268,15 +277,3 @@ def fit_observation(config: SKELConfig, observation: SkeletonObservation,
         )
     except (RuntimeError, ArithmeticError, ImportError) as error:
         raise SkeletonFitError("numerical_failure", f"SKEL fitting failed: {error}") from error
-
-
-def fit_skeleton(keypoints_path: Path, output_dir: Path, config: SKELConfig, *,
-                 frame_id: Optional[int] = None, body_id: Optional[int] = None,
-                 fit_strategy: SKELFitStrategy = DEFAULT_SKEL_FIT_STRATEGY) -> dict:
-    output_dir = Path(output_dir)
-    if output_dir.exists() or output_dir.is_symlink():
-        raise FileExistsError("Skeleton output already exists: {}".format(output_dir))
-    observation, constraints, provenance = prepare_skeleton(
-        keypoints_path, frame_id=frame_id, body_id=body_id, fit_strategy=fit_strategy)
-    result = fit_observation(config, observation, constraints)
-    return write_skeleton_result(output_dir, result, provenance)
